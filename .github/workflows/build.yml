@@ -1,0 +1,88 @@
+name: Build and test
+
+on:
+  push:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+    inputs:
+      installers:
+        description: Also build installers to download
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-latest }
+          - { name: Windows, os: windows-latest }
+          - { name: Linux, os: ubuntu-24.04 }
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpcap-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev build-essential
+
+      # Only what's needed to link. wpcap.dll is loaded lazily, so neither the
+      # tests nor the app need Npcap itself to start.
+      - name: Npcap SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://npcap.com/dist/npcap-sdk-1.15.zip -OutFile "$env:RUNNER_TEMP\npcap-sdk.zip"
+          Expand-Archive "$env:RUNNER_TEMP\npcap-sdk.zip" "$env:RUNNER_TEMP\npcap-sdk"
+          "LIB=$env:RUNNER_TEMP\npcap-sdk\Lib\x64;$env:LIB" >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Test
+        run: cargo test --locked
+
+      # Really blocks and unblocks an address, which only a disposable machine
+      # with administrator rights should do.
+      - name: Test blocking with the real firewall
+        env:
+          NETWATCH_REAL_FIREWALL: 1
+        run: cargo test --locked the_real_firewall -- --ignored --nocapture
+
+      - name: Check the build without packet capture
+        run: cargo check --locked --no-default-features
+
+      - name: Build installers
+        if: inputs.installers
+        run: |
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri build
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.installers
+        with:
+          name: NetWatch-${{ matrix.name }}
+          path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 14

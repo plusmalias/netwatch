@@ -5,9 +5,14 @@
 use super::{describe, Core};
 use crate::alerts::{AlertDraft, Severity};
 use crate::apps::{self, AppUsage};
-use crate::health::{self, HealthSample, Outage, OutageEvent, OutageTracker};
+use crate::discovery::{self, ArpMemory};
+use crate::health::{
+    self, AppClosed, DnsEvent, DnsTracker, HealthSample, Outage, OutageEvent, OutageTracker, RouterHabits, RouterId, RouterSigns,
+    SavedOutage,
+};
 use crate::internet::{self, Gate, PublicInfo, SpeedResult};
 use crate::mifi::{self, MifiStatus};
+use crate::net::NetInfo;
 use crate::ping;
 use crate::upnp::{self, Identity, Igd, PortMapping, WanStatus};
 use crate::usage::{self, Forecast, Reading};
@@ -41,6 +46,13 @@ const MAX_OUTAGES: usize = 200;
 const MAX_SPEEDTESTS: usize = 50;
 /// Outages shorter than this are logged but don't alert.
 const OUTAGE_ALERT_MIN_MS: u64 = 30_000;
+/// The outage going on now, kept apart from the finished ones in outages.json.
+const OPEN_OUTAGE_FILE: &str = "outage-now.json";
+const ROUTER_HABITS_FILE: &str = "router-habits.json";
+/// A lookup only counts against DNS if the internet answered this recently.
+const DNS_ONLINE_FRESH_MS: u64 = 30_000;
+/// Marks a DNS alert that hasn't recovered yet.
+const DNS_DOWN_TITLE: &str = "DNS isn't working";
 
 #[derive(Serialize, Clone, Default)]
 pub struct RouterInfo {
@@ -85,6 +97,80 @@ pub struct WatchedHost {
     fails: u32,
     #[serde(skip)]
     first_fail: u64,
+    /// Went down as part of an outage, which has its own alert.
+    #[serde(skip)]
+    in_outage: bool,
+    /// Failed checks since that outage ended.
+    #[serde(skip)]
+    fails_after: u32,
+}
+
+#[derive(Debug, PartialEq)]
+enum WatchChange {
+    Down,
+    /// Back up, after being down this long (ms).
+    Up(u64),
+}
+
+impl WatchedHost {
+    /// Records one check. `covered` means an outage of your own connection
+    /// explains a failure, so it isn't reported as this host's problem unless
+    /// the host stays down once the connection is back.
+    fn record(&mut self, now: u64, rtt: Option<f32>, covered: bool) -> Option<WatchChange> {
+        self.samples.push_back((now, rtt));
+        while self.samples.len() > WATCH_KEEP {
+            self.samples.pop_front();
+        }
+        self.rtt_ms = rtt;
+        if rtt.is_some() {
+            let was_down = self.up == Some(false);
+            let quiet = std::mem::take(&mut self.in_outage);
+            let down_for = now.saturating_sub(self.since);
+            self.fails = 0;
+            self.fails_after = 0;
+            if self.up != Some(true) {
+                self.up = Some(true);
+                self.since = now;
+            }
+            return (was_down && !quiet).then_some(WatchChange::Up(down_for));
+        }
+        if self.fails == 0 {
+            self.first_fail = now;
+        }
+        self.fails += 1;
+        if self.up != Some(false) {
+            if self.fails < WATCH_FAILS_TO_DECLARE {
+                return None;
+            }
+            self.up = Some(false);
+            self.since = self.first_fail;
+            self.in_outage = covered;
+            return (!covered).then_some(WatchChange::Down);
+        }
+        if !self.in_outage {
+            return None;
+        }
+        self.fails_after = if covered { 0 } else { self.fails_after + 1 };
+        if self.fails_after < WATCH_FAILS_TO_DECLARE {
+            return None;
+        }
+        self.in_outage = false;
+        Some(WatchChange::Down)
+    }
+}
+
+/// Whether the connection being down explains a host not answering. With the
+/// router itself unreachable nothing can answer; with only the internet down,
+/// hosts on this network still should. With the cause unknown, either may be so.
+fn explained_by_outage(kind: Option<&str>, address: Option<&str>) -> bool {
+    let on_lan = address
+        .and_then(|a| a.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| crate::util::is_private_ip(&ip));
+    match kind {
+        Some("router" | "unknown") => true,
+        Some(_) => !on_lan,
+        None => false,
+    }
 }
 
 const WATCH_INTERVAL: Duration = Duration::from_secs(15);
@@ -154,6 +240,9 @@ pub struct MonitorState {
     pub health: VecDeque<HealthSample>,
     pub health_supported: bool,
     tracker: OutageTracker,
+    dns: DnsTracker,
+    /// A watched host's name couldn't be looked up: check DNS soon.
+    dns_hurry: bool,
     pub outages: Vec<Outage>,
     pub wifi: Option<WifiInfo>,
     pub firewall: Option<FirewallInfo>,
@@ -187,6 +276,8 @@ pub struct MonitorSnapshot {
     pub health_supported: bool,
     pub outage: Option<Outage>,
     pub outages: Vec<Outage>,
+    /// Since when names can't be looked up although the internet works.
+    pub dns_down: Option<u64>,
     pub wifi: Option<WifiInfo>,
     pub firewall: Option<FirewallInfo>,
     pub public: Option<PublicInfo>,
@@ -266,6 +357,103 @@ fn local_clock(ts: u64) -> String {
         .map_or_else(String::new, |t| t.format("%H:%M").to_string())
 }
 
+/// Looks for the router without ping: a TCP connection (refused counts too),
+/// then the neighbour table, which the pings just made the system refresh.
+fn router_signs(net: &NetInfo, arp: &mut ArpMemory) -> RouterSigns {
+    let Some(gw) = net.gateway_ip else { return RouterSigns::default() };
+    // Windows takes about two seconds to report a refused connection.
+    let tcp = ping::tcp_probe_many(&[gw], Duration::from_millis(2500)).contains_key(&gw);
+    let table = discovery::read_arp_table(&net.interface, net.ip);
+    let fresh = arp.fresh(&table, now_ms()).contains(&gw);
+    let listed = table.iter().any(|e| e.ip == gw);
+    // Linux and Windows drop a neighbour that stops answering within seconds;
+    // macOS keeps it for minutes, so there only a new answer is proof.
+    RouterSigns { tcp, listed, heard: listed && (fresh || !cfg!(target_os = "macos")) }
+}
+
+/// The alert's words while an outage is going on.
+fn outage_started_text(o: &Outage, gw: Option<Ipv4Addr>) -> (String, String) {
+    let since = local_clock(o.start);
+    match o.kind.as_str() {
+        "router" => (
+            format!("Can't reach the router since {since}"),
+            format!(
+                "This computer stopped getting answers from your router{} at {since}. That's usually a Wi-Fi dropout or the router restarting. Check that this computer is still on your network and that the router is on.",
+                gw.map(|g| format!(" at {g}")).unwrap_or_default()
+            ),
+        ),
+        "internet" => (
+            format!("Internet down since {since}"),
+            format!(
+                "Your router answers but the internet hasn't since {since} (1.1.1.1 and 8.8.8.8 are unreachable). The problem is on the router's internet link or your provider's side. Restarting the router sometimes helps."
+            ),
+        ),
+        _ => (
+            format!("Internet down since {since}"),
+            format!(
+                "The internet stopped answering at {since} (1.1.1.1 and 8.8.8.8 are unreachable). NetWatch can't tell whether the problem is your home network or your provider, because your router doesn't answer its checks. Check that this computer is still on your network, then try restarting the router."
+            ),
+        ),
+    }
+}
+
+/// The alert's words once an outage is over, or as far as it was seen.
+fn outage_ended_text(o: &Outage, gw: Option<Ipv4Addr>) -> (String, String) {
+    let (from, to, dur) = (local_clock(o.start), local_clock(o.end.unwrap_or(o.start)), health::fmt_duration(o.known_ms()));
+    let at_least = if o.app_closed == Some(AppClosed::End) { "at least " } else { "" };
+    let (title, mut detail) = match o.kind.as_str() {
+        "router" => (
+            format!("Lost connection to the router for {at_least}{dur}"),
+            format!(
+                "From {from} to {to} this computer couldn't reach your router{}. That's usually a Wi-Fi dropout or the router restarting.",
+                gw.map(|g| format!(" at {g}")).unwrap_or_default()
+            ),
+        ),
+        "internet" => (
+            format!("Internet was down for {at_least}{dur}"),
+            format!(
+                "From {from} to {to} your router answered but the internet didn't (1.1.1.1 and 8.8.8.8 were unreachable). The problem was on the router's internet link or your provider's side."
+            ),
+        ),
+        _ => (
+            format!("Internet was down for {at_least}{dur}"),
+            format!(
+                "From {from} to {to} the internet didn't answer (1.1.1.1 and 8.8.8.8 were unreachable). NetWatch can't tell whether the problem was your home network or your provider, because your router doesn't answer its checks."
+            ),
+        ),
+    };
+    match o.app_closed {
+        Some(AppClosed::End) => detail.push_str(&format!(
+            " NetWatch wasn't running after {to}, so it doesn't know when the connection came back."
+        )),
+        Some(AppClosed::Part) => detail.push_str(&format!(
+            " NetWatch wasn't running for part of that time; {dur} is how long it saw the connection down."
+        )),
+        None if o.checked_ms.is_some() => detail.push_str(&format!(
+            " This computer was asleep for most of that time; {dur} is how long NetWatch was checking."
+        )),
+        None => {}
+    }
+    (title, detail)
+}
+
+fn dns_down_text(since: u64) -> String {
+    format!(
+        "The internet answers, but since {} this computer can't look up names, so websites and most apps won't load. DNS turns names like example.com into addresses. Try restarting your router. If you use a VPN, DNS filter or ad blocker, check it. If that doesn't help, set this computer's DNS to 1.1.1.1 or 9.9.9.9.",
+        local_clock(since)
+    )
+}
+
+fn dns_up_text(since: u64, now: u64) -> (String, String) {
+    let (from, to) = (local_clock(since), local_clock(now));
+    (
+        "DNS is working again".into(),
+        format!(
+            "From {from} this computer couldn't look up names, although the internet itself answered. Lookups were working again by {to}. If it keeps happening, setting the router's DNS to 1.1.1.1 or 9.9.9.9 usually helps."
+        ),
+    )
+}
+
 impl MonitorState {
     pub fn load(dir: &Path) -> Self {
         let router: RouterFile = load_json(&dir.join("router.json"));
@@ -276,7 +464,7 @@ impl MonitorState {
             speed_sched: load_json(&dir.join("speedtest-schedule.json")),
             link_log: load_json(&dir.join("mobile-link.json")),
             health_supported: true,
-            apps: cfg!(target_os = "macos").then(Vec::new),
+            apps: (!cfg!(windows)).then(Vec::new),
             ..Default::default()
         }
     }
@@ -287,6 +475,7 @@ impl Core {
         let usage = self.usage_hours(now_ms().saturating_sub(62 * 24 * 3_600_000));
         let forecast = self.forecast();
         let speedtest_next = self.speedtest_next();
+        let outages = self.outages_checked();
         let m = self.mon.lock().unwrap();
         MonitorSnapshot {
             router: m.router.clone(),
@@ -296,7 +485,8 @@ impl Core {
             health: m.health.iter().copied().collect(),
             health_supported: m.health_supported,
             outage: m.tracker.current().cloned(),
-            outages: m.outages.clone(),
+            outages,
+            dns_down: m.dns.down_since(),
             wifi: m.wifi.clone(),
             firewall: m.firewall.clone(),
             public: m.public.clone(),
@@ -311,9 +501,30 @@ impl Core {
         }
     }
 
+    /// The outage log, with older entries that ran through a sleep marked with
+    /// how long the connection was really checked. The file isn't rewritten.
+    fn outages_checked(&self) -> Vec<Outage> {
+        let mut list = self.mon.lock().unwrap().outages.clone();
+        let history = self.history.lock().unwrap();
+        for o in &mut list {
+            let (Some(end), None) = (o.end, o.checked_ms) else { continue };
+            let len = end.saturating_sub(o.start);
+            let checked = history.checked_ms(o.start, end, HEALTH_INTERVAL.as_millis() as u64);
+            o.checked_ms = checked.filter(|_| len > 10 * 60_000).and_then(|c| health::mostly_asleep(c, len));
+        }
+        list
+    }
+
     /// The kind of outage going on right now, if any.
     pub(super) fn monitor_snapshot_outage(&self) -> Option<String> {
         self.mon.lock().unwrap().tracker.current().map(|o| o.kind.clone())
+    }
+
+    /// What's wrong with the connection right now, if anything: an outage's
+    /// kind, or "dns".
+    pub(super) fn connection_problem(&self) -> Option<String> {
+        self.monitor_snapshot_outage()
+            .or_else(|| self.mon.lock().unwrap().dns.down_since().map(|_| "dns".into()))
     }
 
     pub(super) fn start_monitors(self: &Arc<Self>) {
@@ -321,6 +532,8 @@ impl Core {
         thread::spawn(move || core.router_loop());
         let core = self.clone();
         thread::spawn(move || core.health_loop());
+        let core = self.clone();
+        thread::spawn(move || core.dns_loop());
         let core = self.clone();
         thread::spawn(move || core.wifi_loop());
         let core = self.clone();
@@ -572,7 +785,7 @@ impl Core {
                 key,
                 title,
                 detail: format!(
-                    "Your network has used {:.1} GB of its {cap_gb} GB allowance since {}, according to your router. Check the Network page to see when it was used, and Traffic for which apps on this computer used the most.",
+                    "Your network has used {:.1} GB of its {cap_gb} GB allowance since {}, according to your router. Check the Data usage page to see when it was used, and Traffic for which apps on this computer used the most.",
                     used as f64 / 1e9,
                     start.format("%-d %B")
                 ),
@@ -633,22 +846,40 @@ impl Core {
 
     fn health_loop(self: &Arc<Self>) {
         let interval_ms = HEALTH_INTERVAL.as_millis() as u64;
+        let mut tcp_works = false;
+        let habits_file = self.dir.join(ROUTER_HABITS_FILE);
+        let mut habits: RouterHabits = load_json(&habits_file);
+        let mut arp = ArpMemory::default();
+        // An outage that was going on when NetWatch last closed.
+        let open_file = self.dir.join(OPEN_OUTAGE_FILE);
+        let mut left_open: Option<SavedOutage> = load_json(&open_file);
+        let mut alerted = 0;
         loop {
             thread::sleep(HEALTH_INTERVAL);
-            let Some(gw) = self.net.read().unwrap().as_ref().map(|n| n.gateway_ip) else {
+            let Some(net) = self.net.read().unwrap().clone() else {
                 continue;
             };
+            let gw = net.gateway_ip;
+            let router = RouterId { ip: gw, mac: net.gateway_mac.clone() };
             let internet: Vec<Ipv4Addr> = health::INTERNET_TARGETS.iter().map(|o| Ipv4Addr::from(*o)).collect();
             let mut targets = internet.clone();
             targets.extend(gw);
             let replies = match ping::ping_many(&targets, Duration::from_secs(2)) {
                 Ok(r) => r,
                 Err(_) => {
-                    // No unprivileged ICMP on this system.
-                    self.mon.lock().unwrap().health_supported = false;
-                    return;
+                    // No unprivileged ICMP right now; the next check tries it
+                    // again. TCP can be blocked too, so until it has reached
+                    // the internet once, silence doesn't mean an outage.
+                    let r = ping::tcp_connection_check(&targets, Duration::from_secs(2));
+                    tcp_works |= internet.iter().any(|ip| r.contains_key(ip));
+                    if !tcp_works {
+                        self.mon.lock().unwrap().health_supported = false;
+                        continue;
+                    }
+                    r
                 }
             };
+            self.mon.lock().unwrap().health_supported = true;
             let round = |ms: f32| (ms * 10.0).round() / 10.0;
             let sample = HealthSample {
                 ts: now_ms(),
@@ -659,76 +890,195 @@ impl Core {
                     .map(|r| round(r.rtt_ms))
                     .reduce(f32::min),
             };
+            if let Some(saved) = left_open.take() {
+                self.pick_up_outage(saved, sample.ts, &router);
+            }
+            let (first_fail, about_to_declare) = {
+                let m = self.mon.lock().unwrap();
+                (sample.internet_ms.is_none() && m.tracker.all_well(), m.tracker.about_to_declare())
+            };
+            let was = habits.clone();
+            if habits.learn(&router, &sample) {
+                habits.learn_signs(router_signs(&net, &mut arp));
+            }
+            if habits.differs(&was) {
+                save_json(&habits_file, &habits);
+            }
+            if first_fail {
+                // What the table says now, to compare with if this turns into an outage.
+                arp.fresh(&discovery::read_arp_table(&net.interface, net.ip), sample.ts);
+            }
+            let kind = if sample.internet_ms.is_none() && about_to_declare {
+                habits.blame(&router, &sample, || router_signs(&net, &mut arp))
+            } else {
+                "internet"
+            };
+            let (event, outage, settling, seen) = {
+                let mut m = self.mon.lock().unwrap();
+                m.tracker.set_router(&router);
+                m.health.push_back(sample);
+                while m.health.len() > HEALTH_KEEP {
+                    m.health.pop_front();
+                }
+                let event = m.tracker.update(&sample, interval_ms, kind);
+                if let Some(OutageEvent::Ended(o)) = &event {
+                    self.log_outage(&mut m, o);
+                } else if let Some(saved) = m.tracker.saved() {
+                    // Written as it goes, so quitting or a crash doesn't lose it.
+                    save_json(&open_file, &saved);
+                }
+                (event, m.tracker.current().cloned(), m.tracker.settling(sample.ts), m.tracker.seen_ms())
+            };
             {
                 let mut h = self.history.lock().unwrap();
-                h.add_health(&sample);
+                // Failures just after waking would count as packet loss.
+                if sample.internet_ms.is_some() || !settling {
+                    h.add_health(&sample);
+                }
                 // Save about every five minutes.
                 if sample.ts / 1000 % 300 < 10 {
                     h.save();
                 }
             }
-            let (event, outage) = {
-                let mut m = self.mon.lock().unwrap();
-                m.health.push_back(sample);
-                while m.health.len() > HEALTH_KEEP {
-                    m.health.pop_front();
-                }
-                let event = m.tracker.update(&sample, interval_ms);
-                if let Some(OutageEvent::Ended(o)) = &event {
-                    m.outages.push(o.clone());
-                    if m.outages.len() > MAX_OUTAGES {
-                        m.outages.remove(0);
-                    }
-                    save_json(&self.dir.join("outages.json"), &m.outages);
-                }
-                (event, m.tracker.current().cloned())
-            };
             if let Some(OutageEvent::Ended(o)) = &event {
-                self.outage_alert(o, gw);
-                self.emit("outages", self.mon.lock().unwrap().outages.clone());
+                self.outage_ended_alert(o, gw);
+                self.emit("outages", self.outages_checked());
+            }
+            if let Some(o) = outage.as_ref().filter(|o| o.start != alerted && seen.is_some_and(|ms| ms >= OUTAGE_ALERT_MIN_MS)) {
+                alerted = o.start;
+                self.outage_started_alert(o, gw);
             }
             self.emit("health", HealthEvent { sample, outage });
         }
     }
 
-    fn outage_alert(&self, o: &Outage, gw: Option<Ipv4Addr>) {
-        let end = o.end.unwrap_or(o.start);
-        let took = end.saturating_sub(o.start);
-        if took < OUTAGE_ALERT_MIN_MS {
+    /// Adds a finished outage to the log and forgets it as the open one.
+    fn log_outage(&self, m: &mut MonitorState, o: &Outage) {
+        // Already there if NetWatch died between the two writes below.
+        m.outages.retain(|x| x.start != o.start);
+        m.outages.push(o.clone());
+        if m.outages.len() > MAX_OUTAGES {
+            m.outages.remove(0);
+        }
+        save_json(&self.dir.join("outages.json"), &m.outages);
+        let _ = std::fs::remove_file(self.dir.join(OPEN_OUTAGE_FILE));
+    }
+
+    /// Carries on with an outage from before a restart, or closes it where it
+    /// was last seen if this is another network or much later.
+    fn pick_up_outage(&self, saved: SavedOutage, now: u64, router: &RouterId) {
+        if saved.resumable(now, router) {
+            self.mon.lock().unwrap().tracker.resume(saved);
             return;
         }
-        let (from, to, dur) = (local_clock(o.start), local_clock(end), health::fmt_duration(took));
-        let (title, detail) = if o.kind == "router" {
-            (
-                format!("Lost connection to the router for {dur}"),
-                format!(
-                    "From {from} to {to} this computer couldn't reach your router{}. That's usually a Wi-Fi dropout or the router restarting.",
-                    gw.map(|g| format!(" at {g}")).unwrap_or_default()
-                ),
-            )
-        } else {
-            (
-                format!("Internet was down for {dur}"),
-                format!(
-                    "From {from} to {to} your router answered but the internet didn't (1.1.1.1 and 8.8.8.8 were unreachable). The problem was on the router's internet link or your provider's side."
-                ),
-            )
-        };
+        let gw = saved.router.ip;
+        let o = saved.close();
+        self.log_outage(&mut self.mon.lock().unwrap(), &o);
+        self.outage_ended_alert(&o, gw);
+        self.emit("outages", self.outages_checked());
+    }
+
+    fn outage_started_alert(&self, o: &Outage, gw: Option<Ipv4Addr>) {
+        let key = o.start.to_string();
+        // One carried over a restart has its alert already.
+        if self.alerts.lock().unwrap().has("outage", &key) {
+            return;
+        }
+        let (title, detail) = outage_started_text(o, gw);
         self.alert(AlertDraft {
             severity: Severity::Low,
             kind: "outage",
-            key: o.start.to_string(),
+            key,
             title,
             detail,
         });
     }
 
+    /// Turns the alert from when it started into a record of the whole outage.
+    fn outage_ended_alert(&self, o: &Outage, gw: Option<Ipv4Addr>) {
+        let key = o.start.to_string();
+        let (title, detail) = outage_ended_text(o, gw);
+        if self.amend_alert("outage", &key, &title, &detail) || o.known_ms() < OUTAGE_ALERT_MIN_MS {
+            return;
+        }
+        self.alert(AlertDraft {
+            severity: Severity::Low,
+            kind: "outage",
+            key,
+            title,
+            detail,
+        });
+    }
+
+    // ------------------------------------------------------------ DNS
+
+    /// Now and then looks up a name the way every app does, through the
+    /// system's resolver, to notice DNS failing while the internet works.
+    fn dns_loop(self: &Arc<Self>) {
+        // Let a couple of connection checks come in first.
+        thread::sleep(Duration::from_secs(25));
+        let mut left_down = self.dns_alert_left_open();
+        loop {
+            if self.net.read().unwrap().is_none() {
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+            // Its own thread, because a lookup that gets no answer takes many seconds.
+            let resolved = health::dns_works(|n| dns_lookup::lookup_host(n).is_ok_and(|a| !a.is_empty()));
+            let now = now_ms();
+            let (event, down) = {
+                let mut m = self.mon.lock().unwrap();
+                let online = m.tracker.current().is_none()
+                    && m.health
+                        .back()
+                        .is_some_and(|h| h.internet_ms.is_some() && now.saturating_sub(h.ts) <= DNS_ONLINE_FRESH_MS);
+                if let Some(since) = left_down.take() {
+                    if resolved || now.saturating_sub(since) <= health::RESUME_MAX_MS {
+                        m.dns.resume(since);
+                    }
+                }
+                m.dns_hurry = false;
+                (m.dns.update(now, online, resolved), m.dns.down_since())
+            };
+            match event {
+                Some(DnsEvent::Down { since }) => {
+                    let detail = dns_down_text(since);
+                    self.alert(AlertDraft {
+                        severity: Severity::Low,
+                        kind: "dns_down",
+                        key: since.to_string(),
+                        title: DNS_DOWN_TITLE.into(),
+                        detail,
+                    });
+                }
+                Some(DnsEvent::Up { since }) => {
+                    let (title, detail) = dns_up_text(since, now);
+                    self.amend_alert("dns_down", &since.to_string(), &title, &detail);
+                }
+                None => {}
+            }
+            self.emit("dns_down", down);
+            let asked = std::time::Instant::now();
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                let m = self.mon.lock().unwrap();
+                if m.dns.due(asked.elapsed().as_millis() as u64, m.dns_hurry) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// When the DNS failure began that was still going on as NetWatch last closed.
+    fn dns_alert_left_open(&self) -> Option<u64> {
+        let log = self.alerts.lock().unwrap();
+        let last = log.alerts.iter().rev().find(|a| a.kind == "dns_down")?;
+        (last.title == DNS_DOWN_TITLE).then(|| last.key.parse().ok())?
+    }
+
     // ------------------------------------------------------------ wifi
 
     fn wifi_loop(self: &Arc<Self>) {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
         loop {
             let iface = self.net.read().unwrap().as_ref().map(|n| n.interface.clone());
             let mut w = iface.as_deref().and_then(wifi::read);
@@ -865,41 +1215,32 @@ impl Core {
             let mut changes = Vec::new();
             {
                 let mut m = self.mon.lock().unwrap();
+                // An outage is declared after three failed checks; the last two
+                // failing is enough here, so a host isn't reported seconds before it.
+                // Right after waking nothing answers yet; that isn't the host either.
+                let waking = m.tracker.settling(now).then(|| "router".to_string());
+                let outage = m.tracker.current().map(|o| o.kind.clone()).or(waking).or_else(|| {
+                    let last: Vec<&HealthSample> = m.health.iter().rev().take(2).collect();
+                    let failing = last.len() == 2 && last.iter().all(|h| h.internet_ms.is_none());
+                    failing.then(|| if last[0].gateway_ms.is_some() { "internet" } else { "router" }.to_string())
+                });
+                let dns_failing = m.dns.failing();
+                let mut hurry = false;
                 for (target, (address, rtt)) in results {
                     let Some(w) = m.watch.iter_mut().find(|w| w.target == target) else { continue };
+                    // A name nobody can look up isn't this host's problem while DNS is failing.
+                    let no_name = address.is_none();
+                    hurry |= no_name && w.fails == 0;
                     w.address = address.or(w.address.take());
-                    w.samples.push_back((now, rtt));
-                    while w.samples.len() > WATCH_KEEP {
-                        w.samples.pop_front();
-                    }
-                    w.rtt_ms = rtt;
-                    match rtt {
-                        Some(_) => {
-                            w.fails = 0;
-                            if w.up != Some(true) {
-                                if w.up == Some(false) {
-                                    changes.push((target.clone(), true, now.saturating_sub(w.since)));
-                                }
-                                w.up = Some(true);
-                                w.since = now;
-                            }
-                        }
-                        None => {
-                            if w.fails == 0 {
-                                w.first_fail = now;
-                            }
-                            w.fails += 1;
-                            if w.fails >= WATCH_FAILS_TO_DECLARE && w.up != Some(false) {
-                                w.up = Some(false);
-                                w.since = w.first_fail;
-                                changes.push((target.clone(), false, 0));
-                            }
-                        }
+                    let covered = explained_by_outage(outage.as_deref(), w.address.as_deref()) || no_name && dns_failing;
+                    if let Some(change) = w.record(now, rtt, covered) {
+                        changes.push((target, change));
                     }
                 }
+                m.dns_hurry |= hurry;
             }
-            for (target, up, down_for) in changes {
-                let draft = if up {
+            for (target, change) in changes {
+                let draft = if let WatchChange::Up(down_for) = change {
                     AlertDraft {
                         severity: Severity::Low,
                         kind: "host_up",
@@ -975,7 +1316,7 @@ impl Core {
             if outages.is_empty() {
                 lines.push("No internet outages".into());
             } else {
-                let total: u64 = outages.iter().map(|o| o.end.unwrap_or(o.start).saturating_sub(o.start)).sum();
+                let total: u64 = outages.iter().map(|o| o.known_ms()).sum();
                 lines.push(format!(
                     "{} outage{} ({} offline in total)",
                     outages.len(),
@@ -1101,11 +1442,20 @@ impl Core {
     // ------------------------------------------------------------ apps
 
     fn apps_loop(self: &Arc<Self>) {
+        let mut failures = 0;
         loop {
             let Some(rows) = apps::sample() else {
-                self.mon.lock().unwrap().apps = None;
-                return;
+                if cfg!(windows) {
+                    return; // Never shared there, and the page says so.
+                }
+                failures += 1;
+                let list = self.apps.lock().unwrap().failed();
+                self.mon.lock().unwrap().apps = list.clone();
+                self.emit("apps", list);
+                thread::sleep(apps::retry_delay(failures));
+                continue;
             };
+            failures = 0;
             let list = {
                 let mut tracker = self.apps.lock().unwrap();
                 let mut sys = self.sys.lock().unwrap();
@@ -1267,6 +1617,85 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds checks 15 s apart; `true` in `checks` is an answer.
+    fn watch(checks: &[(bool, bool)]) -> Vec<(usize, WatchChange)> {
+        let mut w = WatchedHost::default();
+        checks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(up, covered))| Some((i, w.record(i as u64 * 15_000, up.then_some(9.0), covered)?)))
+            .collect()
+    }
+
+    #[test]
+    fn a_watched_host_reports_its_own_failures() {
+        let (ok, bad) = ((true, false), (false, false));
+        assert_eq!(watch(&[ok, bad, bad, ok]), vec![]);
+        assert_eq!(watch(&[ok, bad, bad, bad, bad, ok]), vec![(3, WatchChange::Down), (5, WatchChange::Up(60_000))]);
+    }
+
+    #[test]
+    fn an_outage_is_not_also_reported_per_host() {
+        let (ok, out, bad) = ((true, false), (false, true), (false, false));
+        assert_eq!(watch(&[ok, out, out, out, out, ok, ok]), vec![]);
+        // Still down after the connection came back: that is the host's problem.
+        assert_eq!(watch(&[ok, out, out, out, bad, bad, bad, bad]), vec![(6, WatchChange::Down)]);
+        // A later failure of its own is reported as usual.
+        assert_eq!(watch(&[ok, out, out, out, ok, bad, bad, bad]), vec![(7, WatchChange::Down)]);
+    }
+
+    #[test]
+    fn an_internet_outage_does_not_explain_a_silent_device_at_home() {
+        assert!(explained_by_outage(Some("internet"), Some("1.1.1.1")));
+        assert!(explained_by_outage(Some("internet"), None));
+        assert!(!explained_by_outage(Some("internet"), Some("192.168.0.20")));
+        assert!(explained_by_outage(Some("router"), Some("192.168.0.1")));
+        assert!(explained_by_outage(Some("unknown"), Some("192.168.0.20")));
+        assert!(!explained_by_outage(None, Some("1.1.1.1")));
+    }
+
+    #[test]
+    fn outage_alerts_say_only_what_is_known() {
+        let o = |kind: &str, end, checked_ms, app_closed| Outage { start: 0, end, kind: kind.into(), checked_ms, app_closed };
+        let gw = Some(Ipv4Addr::new(192, 168, 0, 1));
+        let (title, detail) = outage_started_text(&o("router", None, None, None), gw);
+        assert!(title.starts_with("Can't reach the router") && detail.contains("192.168.0.1"));
+        assert!(outage_started_text(&o("internet", None, None, None), gw).1.contains("Your router answers"));
+        for detail in [
+            outage_started_text(&o("unknown", None, None, None), gw).1,
+            outage_ended_text(&o("unknown", Some(60_000), None, None), gw).1,
+        ] {
+            assert!(detail.contains("can't tell") && !detail.contains("router answer"), "{detail}");
+        }
+        assert_eq!(outage_ended_text(&o("internet", Some(60_000), None, None), gw).0, "Internet was down for 1m 0s");
+        let (title, detail) = outage_ended_text(&o("internet", Some(60_000), None, Some(AppClosed::End)), gw);
+        assert_eq!(title, "Internet was down for at least 1m 0s");
+        assert!(detail.contains("doesn't know when"));
+        let (title, detail) = outage_ended_text(&o("internet", Some(600_000), Some(60_000), Some(AppClosed::Part)), gw);
+        assert_eq!(title, "Internet was down for 1m 0s");
+        assert!(detail.contains("wasn't running for part") && !detail.contains("asleep"));
+        assert!(outage_ended_text(&o("internet", Some(600_000), Some(60_000), None), gw).1.contains("asleep"));
+    }
+
+    #[test]
+    fn the_open_outage_file_loads_back_or_counts_as_none() {
+        let dir = std::env::temp_dir().join(format!("netwatch-open-outage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(OPEN_OUTAGE_FILE);
+        assert_eq!(load_json::<Option<SavedOutage>>(&file), None);
+        let saved = SavedOutage {
+            outage: Outage { start: 5, end: None, kind: "internet".into(), checked_ms: None, app_closed: None },
+            last_fail: 9,
+            checked: 4,
+            router: RouterId::default(),
+        };
+        save_json(&file, &saved);
+        assert_eq!(load_json::<Option<SavedOutage>>(&file), Some(saved));
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(load_json::<Option<SavedOutage>>(&file), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Needs the internet: `cargo test live_ -- --ignored --nocapture`
     #[test]

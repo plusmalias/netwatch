@@ -9,20 +9,20 @@ use crate::alerts::{AlertDraft, Severity};
 use crate::bluetooth::{self, BleDevice, BtInfo};
 use crate::bt_bands;
 use crate::bt_presence::{PresenceBook, PresenceEntry, StalePaired};
+use crate::bt_tags::{self, PlaceWatch, TravelWatch};
 use crate::util::now_ms;
+use btleplug::api::CentralState;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PAIRED_INTERVAL: Duration = Duration::from_secs(60);
 /// Devices not heard from in this long drop off the nearby list.
 pub(super) const NEARBY_KEEP_MS: u64 = 30 * 60_000;
-/// An unknown tracker within range this long raises an alert.
-const TRACKER_ALERT_AFTER_MS: u64 = 15 * 60_000;
 const EMIT_INTERVAL_MS: u64 = 2_000;
 /// Re-read a device's advertisement at most this often.
 const REFRESH_MS: u64 = 1_000;
@@ -30,6 +30,53 @@ const REFRESH_MS: u64 = 1_000;
 const LOCATE_REFRESH_MS: u64 = 150;
 /// Presence history is written to disk at most this often.
 const SAVE_EVERY_MS: u64 = 60_000;
+/// How often to look whether Bluetooth is on.
+const POWER_POLL: Duration = Duration::from_secs(10);
+
+/// What to do about the scan, given whether Bluetooth is on.
+#[derive(Debug, PartialEq)]
+enum ScanStep {
+    Start,
+    /// Leave it off and wait. On Linux, starting a scan would switch Bluetooth
+    /// on by itself, which is the user's choice to make.
+    Wait,
+    Keep,
+}
+
+fn scan_step(scanning: bool, power: &CentralState) -> ScanStep {
+    match power {
+        CentralState::PoweredOff => ScanStep::Wait,
+        _ if scanning => ScanStep::Keep,
+        // Unknown is what macOS says until the user has answered its prompt.
+        _ => ScanStep::Start,
+    }
+}
+
+/// How long to wait before listening again after it failed: 5 seconds, then
+/// twice as long each time, up to 5 minutes.
+#[derive(Default)]
+struct ScanRetry {
+    tries: u32,
+}
+
+impl ScanRetry {
+    const FIRST: Duration = Duration::from_secs(5);
+    const MAX: Duration = Duration::from_secs(5 * 60);
+    /// Listening this long counts as recovered.
+    const HEALTHY: Duration = Duration::from_secs(60);
+
+    fn ran(&mut self, listening_for: Duration) {
+        if listening_for >= Self::HEALTHY {
+            self.tries = 0;
+        }
+    }
+
+    fn next_wait(&mut self) -> Duration {
+        let wait = (Self::FIRST * (1 << self.tries.min(10))).min(Self::MAX);
+        self.tries += 1;
+        wait
+    }
+}
 
 #[derive(Default)]
 pub struct BtState {
@@ -39,6 +86,14 @@ pub struct BtState {
     pub scan_state: String,
     mine: BTreeSet<String>,
     stop: Option<Arc<AtomicBool>>,
+    /// Listening failed and is waiting for its next try. "Try again" clears
+    /// it, which ends the wait.
+    waiting_retry: bool,
+    /// How long NetWatch has listened since it started; stands still otherwise.
+    listened_ms: u64,
+    /// Which network this computer is on, and where unknown tags were heard.
+    places: PlaceWatch,
+    travel: TravelWatch,
     /// The device the user is locating, which gets fast updates.
     locate: Option<String>,
     spam: bluetooth::SpamDetector,
@@ -84,6 +139,8 @@ struct LocateEvent {
 struct BtFile {
     mine: BTreeSet<String>,
     presence: PresenceBook,
+    /// Pairs of routers found to be at the same place.
+    same_place: Vec<(String, String)>,
 }
 
 impl BtState {
@@ -92,6 +149,7 @@ impl BtState {
         BtState {
             mine: f.mine,
             book: f.presence,
+            places: PlaceWatch::new(f.same_place),
             scan_state: "off".into(),
             ..Default::default()
         }
@@ -101,7 +159,47 @@ impl BtState {
         BtFile {
             mine: self.mine.clone(),
             presence: self.book.clone(),
+            same_place: self.places.same.clone(),
         }
+    }
+
+    fn is_current(&self, stop: &Arc<AtomicBool>) -> bool {
+        self.stop.as_ref().is_some_and(|s| Arc::ptr_eq(s, stop))
+    }
+
+    /// Joins up tags that changed their identifier (see `bt_tags`).
+    fn settle_tags(&mut self) {
+        let tags: Vec<bt_tags::Tag> = self
+            .nearby
+            .values()
+            .filter(|d| !d.mine && d.stay.heard_at > 0)
+            .filter_map(|d| Some(bt_tags::Tag { id: d.id.clone(), make: d.tracker.clone()?, stay: d.stay.clone(), settled: d.first_id.is_some() }))
+            .collect();
+        for (id, old) in bt_tags::settle(&tags, self.listened_ms) {
+            let before = old.and_then(|o| self.nearby.get(&o)).map(|o| (o.id.clone(), o.first_id.clone(), o.stay.clone()));
+            let Some(d) = self.nearby.get_mut(&id) else { continue };
+            match before {
+                Some((old, first_id, stay)) => {
+                    bt_tags::join(&mut d.stay, &stay);
+                    d.first_id = Some(first_id.unwrap_or_else(|| old.clone()));
+                    self.travel.renamed(&old, &id);
+                }
+                None => d.first_id = Some(id),
+            }
+        }
+    }
+
+    /// Unknown tags heard here that were first heard at another place:
+    /// (the tag, minutes since then).
+    fn travelling_tags(&mut self, now: u64) -> Vec<(BleDevice, u64)> {
+        self.travel.prune(now);
+        let mut found = Vec::new();
+        for d in self.nearby.values().filter(|d| bluetooth::is_suspect_tracker(d)) {
+            if let Some(mins) = self.travel.hear(&d.id, d.stay.heard_at, &self.places, now) {
+                found.push((d.clone(), mins));
+            }
+        }
+        found
     }
 
     /// A device was heard. Only devices the user marked as theirs are recorded.
@@ -162,23 +260,21 @@ impl Core {
     }
 
     pub(super) fn start_bluetooth(self: &Arc<Self>) {
-        if cfg!(target_os = "macos") {
-            let core = self.clone();
-            thread::spawn(move || loop {
-                let info = bluetooth::read_paired();
-                {
-                    let mut bt = core.bt.lock().unwrap();
-                    if let Some(i) = &info {
-                        bt.record_paired(i, now_ms());
-                    }
-                    bt.info = info.clone();
+        let core = self.clone();
+        thread::spawn(move || loop {
+            let info = bluetooth::read_paired();
+            {
+                let mut bt = core.bt.lock().unwrap();
+                if let Some(i) = &info {
+                    bt.record_paired(i, now_ms());
                 }
-                core.check_batteries(info.as_ref());
-                core.save_presence(false);
-                core.emit_bt();
-                thread::sleep(PAIRED_INTERVAL);
-            });
-        }
+                bt.info = info.clone();
+            }
+            core.check_batteries(info.as_ref());
+            core.save_presence(false);
+            core.emit_bt();
+            thread::sleep(PAIRED_INTERVAL);
+        });
         if self.settings.read().unwrap().ble_scan {
             let _ = self.set_ble_scan(true);
         }
@@ -189,6 +285,7 @@ impl Core {
             let mut bt = self.bt.lock().unwrap();
             if mine {
                 bt.mine.insert(id.to_string());
+                bt.travel.forget(id);
             } else {
                 bt.mine.remove(id);
                 // Unmarking a device stops recording it and deletes its history.
@@ -276,23 +373,27 @@ impl Core {
             return Ok(());
         }
         if bt.stop.is_some() {
+            // Already on. After a failure this is "Try again": don't wait any longer.
+            if std::mem::take(&mut bt.waiting_retry) {
+                bt.scan_state = "starting".into();
+            }
+            drop(bt);
+            self.emit_bt();
             return Ok(());
         }
         let stop = Arc::new(AtomicBool::new(false));
         bt.stop = Some(stop.clone());
+        bt.waiting_retry = false;
         bt.scan_state = "starting".into();
         drop(bt);
         self.emit_bt();
         let core = self.clone();
         tauri::async_runtime::spawn(async move {
-            let result = core.clone().ble_scan_loop(stop.clone()).await;
+            core.clone().keep_scanning(&stop).await;
             let mut bt = core.bt.lock().unwrap();
-            if bt.stop.as_ref().is_some_and(|s| Arc::ptr_eq(s, &stop)) {
+            if bt.is_current(&stop) {
                 bt.stop = None;
-                bt.scan_state = match result {
-                    Ok(()) => "off".into(),
-                    Err(e) => e,
-                };
+                bt.scan_state = "off".into();
             }
             drop(bt);
             core.emit_bt();
@@ -300,13 +401,61 @@ impl Core {
         Ok(())
     }
 
-    async fn ble_scan_loop(self: Arc<Self>, stop: Arc<AtomicBool>) -> Result<(), String> {
-        use btleplug::api::{Central, CentralEvent, CentralState, Manager as _, Peripheral as _, ScanFilter};
+    /// Listens until the user stops it, starting again after every failure.
+    async fn keep_scanning(self: Arc<Self>, stop: &Arc<AtomicBool>) {
+        let mut retry = ScanRetry::default();
+        // Kept between tries: on Linux every new manager opens a connection
+        // to the system bus that is never closed.
+        let mut manager = None;
+        while !stop.load(Ordering::SeqCst) {
+            let error = match self.scan_once(&mut manager, &mut retry, stop).await {
+                Ok(()) => return,
+                Err(e) => e,
+            };
+            {
+                let mut bt = self.bt.lock().unwrap();
+                if !bt.is_current(stop) {
+                    return;
+                }
+                bt.scan_state = error;
+                bt.waiting_retry = true;
+            }
+            self.emit_bt();
+            let until = Instant::now() + retry.next_wait();
+            while Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !self.bt.lock().unwrap().waiting_retry {
+                    // "Try again": from scratch.
+                    manager = None;
+                    retry = ScanRetry::default();
+                    break;
+                }
+            }
+            let mut bt = self.bt.lock().unwrap();
+            if bt.is_current(stop) {
+                bt.waiting_retry = false;
+            }
+        }
+    }
+
+    /// One go at listening. Returns `Ok` when the user stopped it.
+    async fn scan_once(
+        self: &Arc<Self>,
+        manager: &mut Option<btleplug::platform::Manager>,
+        retry: &mut ScanRetry,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        use btleplug::api::{Central, Manager as _};
         use btleplug::platform::Manager;
-        use futures::StreamExt;
 
         let err = |e: btleplug::Error| format!("Bluetooth error: {e}");
-        let manager = Manager::new().await.map_err(err)?;
+        let manager = match manager {
+            Some(m) => m,
+            None => manager.insert(Manager::new().await.map_err(err)?),
+        };
         let adapter = manager
             .adapters()
             .await
@@ -314,33 +463,77 @@ impl Core {
             .into_iter()
             .next()
             .ok_or("This computer has no Bluetooth adapter.")?;
+        let result = self.ble_scan_loop(&adapter, retry, stop).await;
+        // Also after an error: Linux refuses a second scan while one is open.
+        let _ = adapter.stop_scan().await;
+        result
+    }
+
+    async fn ble_scan_loop(
+        self: &Arc<Self>,
+        adapter: &btleplug::platform::Adapter,
+        retry: &mut ScanRetry,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        use btleplug::api::{Central, CentralEvent, Peripheral as _, ScanFilter};
+        use futures::StreamExt;
+
+        let err = |e: btleplug::Error| format!("Bluetooth error: {e}");
         let mut events = adapter.events().await.map_err(err)?;
         let set_state = |s: &str| {
-            self.bt.lock().unwrap().scan_state = s.to_string();
+            {
+                let mut bt = self.bt.lock().unwrap();
+                if !bt.is_current(stop) || bt.scan_state == s {
+                    return;
+                }
+                bt.scan_state = s.to_string();
+            }
             self.emit_bt();
         };
-        if matches!(adapter.adapter_state().await, Ok(CentralState::PoweredOff)) {
-            set_state("bluetooth_off");
-        }
-        adapter.start_scan(ScanFilter::default()).await.map_err(err)?;
-        if self.bt.lock().unwrap().scan_state != "bluetooth_off" {
-            set_state("scanning");
-        }
+        let mut scanning: Option<Instant> = None;
+        let mut check_power = Instant::now();
         let mut refreshed: HashMap<String, u64> = HashMap::new();
         let mut last_emit = 0u64;
         while !stop.load(Ordering::SeqCst) {
+            if Instant::now() >= check_power {
+                check_power = Instant::now() + POWER_POLL;
+                let power = adapter.adapter_state().await.map_err(err)?;
+                match scan_step(scanning.is_some(), &power) {
+                    ScanStep::Start => {
+                        // One left over from before it was switched off would block a new one.
+                        let _ = adapter.stop_scan().await;
+                        adapter.start_scan(ScanFilter::default()).await.map_err(err)?;
+                        scanning = Some(Instant::now());
+                        set_state("scanning");
+                    }
+                    ScanStep::Wait => {
+                        // Linux also says "off" when the adapter or the Bluetooth
+                        // service is gone; asking about the adapter then fails.
+                        adapter.adapter_info().await.map_err(err)?;
+                        scanning = None;
+                        set_state("bluetooth_off");
+                    }
+                    ScanStep::Keep => {}
+                }
+            }
+            if let Some(since) = scanning {
+                retry.ran(since.elapsed());
+            }
             let next = tokio::time::timeout(Duration::from_millis(500), events.next()).await;
             let id = match next {
-                Ok(None) => break,
+                Ok(None) => return Err("Bluetooth stopped responding.".into()),
                 Err(_) => None,
                 Ok(Some(ev)) => match ev {
                     CentralEvent::StateUpdate(CentralState::PoweredOff) => {
+                        scanning = None;
+                        check_power = Instant::now() + POWER_POLL;
                         set_state("bluetooth_off");
                         None
                     }
                     CentralEvent::StateUpdate(CentralState::PoweredOn) => {
-                        let _ = adapter.start_scan(ScanFilter::default()).await;
-                        set_state("scanning");
+                        // Scan again, once it's certain that it is still on.
+                        scanning = None;
+                        check_power = Instant::now();
                         None
                     }
                     CentralEvent::DeviceDiscovered(id)
@@ -377,13 +570,20 @@ impl Core {
                 last_emit = now;
                 refreshed.retain(|_, t| now - *t < NEARBY_KEEP_MS);
                 self.prune_nearby(now);
-                self.bt.lock().unwrap().smooth_nearby(dt);
+                {
+                    let mut bt = self.bt.lock().unwrap();
+                    bt.smooth_nearby(dt);
+                    if scanning.is_some() {
+                        bt.listened_ms += dt;
+                    }
+                    bt.settle_tags();
+                }
                 self.check_trackers(now);
+                self.check_travel(now);
                 self.save_presence(false);
                 self.emit_bt();
             }
         }
-        let _ = adapter.stop_scan().await;
         Ok(())
     }
 
@@ -394,6 +594,7 @@ impl Core {
         let popup = c.popup;
         let mut bt = self.bt.lock().unwrap();
         let mine = bt.mine.contains(&id);
+        let listened = bt.listened_ms;
         let known_name = name.clone().or_else(|| bt.nearby.get(&id).and_then(|d| d.name.clone()));
         let paired = known_name.as_deref().and_then(|n| {
             let info = bt.info.as_ref()?;
@@ -426,6 +627,8 @@ impl Core {
         }
         d.tx_power = p.tx_power_level.or(d.tx_power);
         if let Some(rssi) = p.rssi {
+            // No signal strength: listed from the system's memory, not heard.
+            d.stay.hear(listened, now);
             d.rssi = Some(rssi);
             d.distance_m = Some((bluetooth::distance_m(rssi, d.tx_power) * 10.0).round() / 10.0);
         }
@@ -480,18 +683,18 @@ impl Core {
                 };
                 away && !d.mine
                     && now.saturating_sub(d.last_seen) < 60_000
-                    && d.last_seen.saturating_sub(d.first_seen) >= TRACKER_ALERT_AFTER_MS
+                    && d.stay.stayed()
             })
             .cloned()
             .collect();
         let today = Local::now().format("%Y-%m-%d").to_string();
         for d in suspects {
-            let key = format!("{}:{today}", d.id);
+            let key = format!("{}:{today}", d.first_id.as_ref().unwrap_or(&d.id));
             if self.alerts.lock().unwrap().has("ble_tracker", &key) {
                 continue;
             }
             let tracker = d.tracker.clone().unwrap_or_else(|| "item tracker".into());
-            let mins = d.last_seen.saturating_sub(d.first_seen) / 60_000;
+            let mins = d.stay.length_ms() / 60_000;
             let near = d
                 .distance_m
                 .map(|m| format!(", roughly {m:.0} m away"))
@@ -502,10 +705,45 @@ impl Core {
                 key,
                 title: format!("Unknown {tracker} has been near you for {mins} minutes"),
                 detail: format!(
-                    "A {tracker} that isn't marked as yours has stayed in Bluetooth range for {mins} minutes (signal {} dBm{near}). If you didn't expect it, check your bags, car and belongings: open the Bluetooth page and watch its signal get stronger as you get closer. If it belongs to you or someone you live with, mark it as yours.",
+                    "An unknown {tracker} that isn't marked as yours has stayed in Bluetooth range for {mins} minutes (signal {} dBm{near}). If you didn't expect it, check your bags, car and belongings: open the Bluetooth page and watch its signal get stronger as you get closer. If it belongs to you or someone you live with, mark it as yours.",
                     d.rssi.unwrap_or(0)
                 ),
             });
+        }
+    }
+
+    /// Notes which network this computer is on, as a sign of where it is. Called
+    /// every few seconds. macOS has Location for this.
+    pub(super) fn note_place(&self, net: &crate::net::NetInfo) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let now = now_ms();
+        let router = net.gateway_mac.as_deref().and_then(|m| {
+            bt_tags::place_id(m, net.gateway_ip, self.used_network_before(m, now))
+        });
+        let mut bt = self.bt.lock().unwrap();
+        if bt.places.read(router, now) {
+            bt.dirty = true;
+        }
+    }
+
+    /// "An unknown tracker has been travelling with you", from a change of
+    /// network. Location does this on macOS (`core/location.rs`).
+    fn check_travel(&self, now: u64) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let found = self.bt.lock().unwrap().travelling_tags(now);
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        for (d, mins) in found {
+            let key = format!("{}:{today}", d.first_id.as_ref().unwrap_or(&d.id));
+            if self.alerts.lock().unwrap().has("tracker_following", &key) {
+                continue;
+            }
+            let tracker = d.tracker.as_deref().unwrap_or("item tracker");
+            let (title, detail) = super::location::following_text(tracker, "this computer", mins, "moved to a different network");
+            self.alert(AlertDraft { severity: Severity::High, kind: "tracker_following", key, title, detail });
         }
     }
 }
@@ -601,5 +839,86 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].sessions, vec![(10_000, 10_000)]);
         assert_eq!(bt.book.last_present("paired:aa"), Some(10_000));
+    }
+
+    #[test]
+    fn a_scan_never_starts_while_bluetooth_is_off() {
+        use CentralState::*;
+        // Starting would switch Bluetooth on by itself on Linux.
+        assert_eq!(scan_step(false, &PoweredOff), ScanStep::Wait);
+        // Switched off while listening: stop and wait too.
+        assert_eq!(scan_step(true, &PoweredOff), ScanStep::Wait);
+        // Switched on again: start, once.
+        assert_eq!(scan_step(false, &PoweredOn), ScanStep::Start);
+        assert_eq!(scan_step(true, &PoweredOn), ScanStep::Keep);
+        // macOS before the user has answered the permission prompt.
+        assert_eq!(scan_step(false, &Unknown), ScanStep::Start);
+    }
+
+    #[test]
+    fn a_failed_scan_is_retried_ever_more_slowly() {
+        let mut r = ScanRetry::default();
+        let waits: Vec<u64> = (0..9).map(|_| r.next_wait().as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+        // Many more failures don't overflow or stop it.
+        for _ in 0..100 {
+            assert_eq!(r.next_wait().as_secs(), 300);
+        }
+        // A scan that fails right away doesn't count as recovered; a healthy one does.
+        r.ran(Duration::from_secs(20));
+        assert_eq!(r.next_wait().as_secs(), 300);
+        r.ran(Duration::from_secs(60));
+        assert_eq!(r.next_wait().as_secs(), 5);
+    }
+
+    #[test]
+    fn a_tag_that_changes_identifier_stays_one_tag() {
+        const MIN: u64 = 60_000;
+        let t0 = 1_000_000 * MIN;
+        let home = "00:00:00:aa:00:01";
+        let work = "00:00:00:bb:00:01";
+        let mut bt = BtState::default();
+        let hear = |bt: &mut BtState, id: &str, t: u64| {
+            bt.listened_ms = t;
+            let d = bt.nearby.entry(id.into()).or_insert_with(|| BleDevice {
+                id: id.into(),
+                tracker: Some("Tile".into()),
+                ..Default::default()
+            });
+            d.stay.hear(t, t0 + t);
+        };
+        for s in 0..12 * 6 {
+            let t = s * 10_000;
+            bt.places.read(Some(home), t0 + t);
+            hear(&mut bt, "a", t);
+            bt.settle_tags();
+            assert!(bt.travelling_tags(t0 + t).is_empty());
+        }
+        for s in 12 * 6..16 * 6 {
+            hear(&mut bt, "b", s * 10_000);
+            bt.settle_tags();
+        }
+        assert!(bt.nearby["b"].stay.stayed());
+        assert_eq!(bt.nearby["b"].first_id.as_deref(), Some("a"));
+        // The first place carries over too, and one marked as mine never counts.
+        for s in 20 * 6..22 * 6 {
+            bt.places.read(Some(work), t0 + s * 10_000);
+        }
+        let t = 22 * MIN - 10_000;
+        hear(&mut bt, "b", t);
+        let found = bt.travelling_tags(t0 + t);
+        assert_eq!(found.iter().map(|(d, m)| (d.id.as_str(), *m)).collect::<Vec<_>>(), [("b", 20)]);
+        bt.nearby.get_mut("b").unwrap().mine = true;
+        assert!(bt.travelling_tags(t0 + t).is_empty());
+    }
+
+    #[test]
+    fn networks_at_the_same_place_are_remembered() {
+        let dir = temp_dir("places");
+        let mut bt = BtState::default();
+        bt.places.same.push(("00:00:00:aa:00:01".into(), "00:00:00:cc:00:01".into()));
+        save_json(&dir.join("bluetooth.json"), &bt.file());
+        assert!(BtState::load(&dir).places.same_place("00:00:00:cc:00:01", "00:00:00:aa:00:01"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

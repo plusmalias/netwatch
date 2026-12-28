@@ -105,6 +105,7 @@ fn status_line(
     }
     match outage {
         Some("router") => return ("bad", "Can't reach your router".into()),
+        Some("dns") => return ("bad", "DNS isn't working".into()),
         Some(_) => return ("bad", "Internet down".into()),
         None => {}
     }
@@ -210,7 +211,7 @@ impl Core {
         let has_net = self.net.read().unwrap().is_some();
         let devices = count_devices(self.store.lock().unwrap().devices.values(), now);
         let digest = digest_alerts(&self.alerts.lock().unwrap().alerts, MINI_ALERTS);
-        let outage = self.monitor_snapshot_outage();
+        let outage = self.connection_problem();
         let capture = self.capture.lock().unwrap().0.clone();
         let (router_ms, internet_ms) = self.latest_latency(now);
         let (latency, counters) = {
@@ -317,6 +318,8 @@ mod tests {
         assert_eq!(line(false, Some("internet"), 3, true, true), ("bad", "Not connected to a network".into()));
         assert_eq!(line(true, Some("internet"), 3, true, true), ("bad", "Internet down".into()));
         assert_eq!(line(true, Some("router"), 0, false, false), ("bad", "Can't reach your router".into()));
+        assert_eq!(line(true, Some("dns"), 3, true, true), ("bad", "DNS isn't working".into()));
+        assert_eq!(line(true, Some("unknown"), 0, false, false), ("bad", "Internet down".into()));
         assert_eq!(line(true, None, 1, false, true), ("warn", "1 alert needs attention".into()));
         assert_eq!(line(true, None, 4, false, false), ("warn", "4 alerts need attention".into()));
         assert_eq!(line(true, None, 2, true, false), ("bad", "2 alerts need attention".into()));

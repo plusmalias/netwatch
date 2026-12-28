@@ -445,8 +445,8 @@ mod tests {
     #[test]
     fn syslog_header_fields_are_printable_ascii_without_spaces() {
         let a = alert(1, Severity::Low, "t", "d");
-        let m = syslog_message(&a, Format::Json, "Maka’s Mac mini", 1);
-        assert_eq!(m.split(' ').nth(2), Some("Maka-s-Mac-mini"));
+        let m = syslog_message(&a, Format::Json, "Alex’s Mac mini", 1);
+        assert_eq!(m.split(' ').nth(2), Some("Alex-s-Mac-mini"));
         // An empty host name and an odd kind become the nil value / hyphens.
         let mut b = a.clone();
         b.kind = "wéird kind".into();

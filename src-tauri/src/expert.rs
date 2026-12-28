@@ -87,7 +87,7 @@ pub const KINDS: &[KindInfo] = &[
         why: "Something probed many ports on this computer in a short time, which is how attackers (and some security tools) look for services to attack.",
         steps: &[
             "If the source is a device on your network, check whether it is yours; a vulnerability scanner or network tool can cause this.",
-            "If it came from the internet, make sure your router isn't forwarding ports you don't need (see UPnP port forwards) and that the macOS firewall is on.",
+            "If it came from the internet, make sure your router isn't forwarding ports you don't need (see UPnP port forwards) and that this computer's firewall is on.",
             "Keep this computer's software up to date.",
         ],
     },
@@ -145,7 +145,7 @@ pub const KINDS: &[KindInfo] = &[
         steps: &[
             "Find the app or page that made the request: Connections shows the app on this computer, and the DNS log shows which device asked.",
             "Scan that device for malware and check its browser extensions.",
-            "If you added the entry to your own blocklist as a test, acknowledge the alert.",
+            "If you added the entry to your own alert list, acknowledge the alert.",
         ],
     },
     KindInfo {
@@ -226,7 +226,7 @@ pub const KINDS: &[KindInfo] = &[
         steps: &[
             "Check that you know the app and expected it to listen.",
             "If you don't need it, quit the app or turn off its sharing option.",
-            "Turn on the macOS firewall in System Settings → Network.",
+            "Turn on this computer's firewall.",
         ],
     },
     KindInfo {
@@ -269,7 +269,7 @@ pub const KINDS: &[KindInfo] = &[
         steps: &[
             "Compare the new servers with your router's DNS settings and your provider's.",
             "If you didn't change anything and the servers are unfamiliar, set the router's DNS to a public resolver (Cloudflare 1.1.1.1 or Quad9 9.9.9.9) and check the router's admin password.",
-            "Run the DNS check on the Connection page to see how the servers answer.",
+            "Run the DNS check on the Tools page to see how the servers answer.",
         ],
     },
     KindInfo {
@@ -304,6 +304,17 @@ pub const KINDS: &[KindInfo] = &[
             "Open Devices and identify it (vendor, name, services).",
             "Mark it trusted if it is yours.",
             "If you don't recognise it, change the Wi-Fi password and see if it comes back.",
+        ],
+    },
+    KindInfo {
+        kind: "new_network",
+        techniques: &[],
+        tactic: "",
+        why: "This computer connected through a router NetWatch hasn't seen before. That happens when you travel or replace a router. NetWatch learns who is on the new network quietly instead of alerting you to every device.",
+        steps: &[
+            "Nothing to do if you just joined another network or changed your router.",
+            "If you did neither, check that you're on the right Wi-Fi network and look at the router's address in Devices.",
+            "After replacing a home router, look through Devices for anything you don't recognise.",
         ],
     },
     KindInfo {
@@ -342,7 +353,7 @@ pub const KINDS: &[KindInfo] = &[
         why: "Your DNS server returns addresses for domains that don't exist. Providers do this to show ads or search pages for typos, and it can break apps; it isn't an attack in itself.",
         steps: &[
             "Switch the router's DNS to a public resolver such as Cloudflare (1.1.1.1) or Quad9 (9.9.9.9).",
-            "Run the DNS check on the Connection page to confirm it stops.",
+            "Run the DNS check on the Tools page to confirm it stops.",
         ],
     },
     KindInfo {
@@ -367,12 +378,23 @@ pub const KINDS: &[KindInfo] = &[
         ],
     },
     KindInfo {
+        kind: "dns_down",
+        techniques: &[],
+        tactic: "",
+        why: "The internet answered but this computer couldn't look up names, so websites and most apps can't connect. It isn't an internet outage, and isn't counted as one.",
+        steps: &[
+            "Restart the router; it usually answers the lookups for your network.",
+            "If you use a VPN, a DNS filter or an ad blocker such as Pi-hole, check that it's running or switch it off.",
+            "If it keeps happening, set this computer's or the router's DNS to a public resolver such as Cloudflare (1.1.1.1) or Quad9 (9.9.9.9).",
+        ],
+    },
+    KindInfo {
         kind: "data_cap",
         techniques: &[],
         tactic: "",
         why: "You are close to or over your monthly data allowance, which can mean extra charges or a slowed connection.",
         steps: &[
-            "Check the Network page for when the data was used and Traffic for which apps used it.",
+            "Check the Data usage page for when the data was used and Traffic for which apps used it.",
             "Pause large downloads, backups and video streaming until the allowance renews.",
         ],
     },
@@ -382,7 +404,7 @@ pub const KINDS: &[KindInfo] = &[
         tactic: "",
         why: "At the pace of the last week, your network is on course to use more than your monthly data allowance before it renews, which can mean extra charges or a slowed connection.",
         steps: &[
-            "Check the Network page for which days used the most, and Traffic for which apps on this computer used it.",
+            "Check the Data usage page for which days used the most, and Traffic for which apps on this computer used it.",
             "Pause large downloads, backups, cloud sync and video streaming, or lower video quality, to bring the pace down.",
             "If you often go over, consider a bigger plan or a top-up before the allowance runs out.",
         ],
@@ -455,7 +477,7 @@ pub const KINDS: &[KindInfo] = &[
         kind: "tracker_following",
         techniques: &[],
         tactic: "",
-        why: "A tracker tag that isn't yours was near this Mac, and still was after the Mac had moved at least 1 km over at least 15 minutes. A tag that rides along with you rather than staying put is how someone can follow your movements.",
+        why: "A tracker tag that isn't yours was near this computer, and still was at least 15 minutes later, after it had moved: 1 km or more by Location on a Mac, or to a different network on Windows and Linux. A tag that rides along with you rather than staying put is how someone can follow your movements.",
         steps: &[
             "Check your bags, jacket pockets and car; watch the signal on the Bluetooth page grow as you get closer.",
             "On an iPhone, open Find My and look under Items for \"Items Detected Near You\"; Android has Unknown tracker alerts in its safety settings.",
@@ -517,9 +539,9 @@ mod tests {
     /// finds new ones; this list catches an entry being dropped by accident.
     const KNOWN_KINDS: &[&str] = &[
         "arp_flood", "arp_spoof", "beacon", "ble_spam", "ble_tracker", "bt_battery", "c2_connection", "c2_traffic", "cert",
-        "daily_summary", "data_cap", "data_forecast", "dga_burst", "dhcp_change", "dns_change", "dns_hijack",
+        "daily_summary", "data_cap", "data_forecast", "dga_burst", "dhcp_change", "dns_change", "dns_down", "dns_hijack",
         "dns_rebinding", "dns_tunnel", "evil_twin", "exposed_service", "host_down", "host_up",
-        "identity_change", "ip_conflict", "launch_item", "link_downgrade", "malicious_domain", "new_device", "new_listener", "outage",
+        "identity_change", "ip_conflict", "launch_item", "link_downgrade", "malicious_domain", "new_device", "new_listener", "new_network", "outage",
         "port_audit", "port_audit_summary", "port_forward", "port_scan", "presence", "rogue_dhcp", "suspicious_port",
         "tls_intercept", "tracker_following", "wifi_security",
     ];

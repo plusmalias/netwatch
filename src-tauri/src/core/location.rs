@@ -12,7 +12,7 @@ use super::bluetooth::NEARBY_KEEP_MS;
 use super::Core;
 use crate::alerts::{AlertDraft, Severity};
 use crate::bluetooth::is_suspect_tracker;
-use crate::location::{self, FollowWatch, Following};
+use crate::location::{self, FollowWatch};
 use crate::util::now_ms;
 use chrono::Local;
 use serde::Serialize;
@@ -210,7 +210,7 @@ impl Core {
                 continue;
             }
             let tracker = suspects.iter().find(|(id, ..)| *id == f.id).map_or("item tracker", |(.., t)| t.as_str());
-            let (title, detail) = following_text(tracker, &f);
+            let (title, detail) = following_text(tracker, "this Mac", f.minutes, &format!("moved about {}", km(f.distance_m)));
             self.alert(AlertDraft { severity: Severity::High, kind: "tracker_following", key, title, detail });
         }
     }
@@ -226,14 +226,14 @@ fn km(metres: f64) -> String {
     }
 }
 
-/// The alert's title and detail. Says how far and how long, never where.
-fn following_text(tracker: &str, f: &Following) -> (String, String) {
+/// The alert's title and detail. Says how it moved and how long ago, never where.
+/// Also used without Location, for a move to another network (`core/bluetooth.rs`).
+pub(super) fn following_text(tracker: &str, computer: &str, minutes: u64, moved: &str) -> (String, String) {
     (
         format!("An unknown {tracker} has been travelling with you"),
         format!(
-            "A {tracker} that isn't marked as yours was near this Mac {} minutes ago and is near it again now, after this Mac moved about {}. That is how someone can follow your movements. What to do: check your bags, jacket pockets and car. On an iPhone, open Find My and look under Items for \"Items Detected Near You\" (on Android, see Unknown tracker alerts in Safety settings). If you find a tag that isn't yours, take a photo and don't just throw it away; contact the police if you feel threatened. If it belongs to you or someone you live with, mark it as yours on the Bluetooth page.",
-            f.minutes,
-            km(f.distance_m)
+            "An unknown {tracker} that isn't marked as yours was near {computer} {} ago and is near it again now, after {computer} {moved}. That is how someone can follow your movements. What to do: check your bags, jacket pockets and car. On an iPhone, open Find My and look under Items for \"Items Detected Near You\" (on Android, see Unknown tracker alerts in Safety settings). If you find a tag that isn't yours, take a photo and don't just throw it away; contact the police if you feel threatened. If it belongs to you or someone you live with, mark it as yours on the Bluetooth page.",
+            if minutes < 120 { format!("{minutes} minutes") } else { format!("{} hours", minutes / 60) }
         ),
     )
 }
@@ -244,16 +244,17 @@ mod tests {
 
     #[test]
     fn the_alert_says_how_far_and_how_long_but_not_where() {
-        let f = Following { id: "tag-1".into(), distance_m: 3_440.0, minutes: 27 };
-        let (title, detail) = following_text("Apple Find My", &f);
+        let (title, detail) = following_text("Apple Find My", "this Mac", 27, &format!("moved about {}", km(3_440.0)));
         assert_eq!(title, "An unknown Apple Find My has been travelling with you");
         assert!(detail.contains("27 minutes ago") && detail.contains("about 3.4 km"));
         // What to do is in the alert itself.
         for hint in ["bags", "Items Detected Near You", "police", "mark it as yours"] {
             assert!(detail.contains(hint), "{hint}");
         }
-        // Nothing that identifies a place or the tracker's address.
-        assert!(!detail.contains("tag-1"));
+        // Without Location: the same warning, about the network.
+        let (same, detail) = following_text("Apple Find My", "this computer", 600, "moved to a different network");
+        assert_eq!(same, title);
+        assert!(detail.contains("10 hours ago") && detail.contains("after this computer moved to a different network"));
         assert_eq!(km(950.0), "0.9 km");
         assert_eq!(km(12_400.0), "12 km");
     }

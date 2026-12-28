@@ -7,7 +7,7 @@ const { listen } = window.__TAURI__.event;
 
 const POLL_MS = 2000;
 const SPARK_SPAN = 10 * 60_000;
-const ACCESS_NOTE = "macOS asks again after every restart.";
+const ACCESS_NOTE = /Mac/.test(navigator.userAgent) ? "macOS asks again after every restart." : "";
 let timer = null;
 let accessError = "";
 

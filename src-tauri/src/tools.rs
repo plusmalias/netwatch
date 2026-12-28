@@ -199,27 +199,150 @@ pub struct VpnStatus {
     /// The default route goes through a tunnel interface.
     pub active: bool,
     pub interface: Option<String>,
-    /// Tunnel interfaces that have an address (utun, ipsec, ppp, wg, tun).
+    /// Tunnel interfaces that have an address.
     pub tunnels: Vec<String>,
 }
 
-fn is_tunnel(name: &str) -> bool {
-    ["utun", "ipsec", "ppp", "wg", "tun", "tap"].iter().any(|p| name.starts_with(p))
+/// A connected network adapter, as far as spotting VPNs needs it.
+struct Adapter {
+    name: String,
+    ipv4: Vec<Ipv4Addr>,
+    tunnel: bool,
+}
+
+/// Goes by name, then by what the kernel says about it: its `uevent` file
+/// and `tun_flags`. The flag tells a TUN device, which only VPNs use, from
+/// the TAP devices virtual machines use too.
+#[cfg_attr(windows, allow(dead_code))]
+fn is_tunnel(name: &str, uevent: &str, tun_flags: &str) -> bool {
+    const IFF_TUN: u32 = 1;
+    let flags = u32::from_str_radix(tun_flags.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+    ["utun", "ipsec", "ppp", "wg", "tun", "tap", "tailscale", "nordlynx", "proton"].iter().any(|p| name.starts_with(p))
+        || uevent.lines().any(|l| l == "DEVTYPE=wireguard")
+        || flags & IFF_TUN != 0
+}
+
+#[cfg(not(windows))]
+fn adapters() -> Vec<Adapter> {
+    let sys = |name: &str, file: &str| std::fs::read_to_string(format!("/sys/class/net/{name}/{file}")).unwrap_or_default();
+    netdev::get_interfaces()
+        .into_iter()
+        .map(|i| Adapter {
+            tunnel: is_tunnel(&i.name, &sys(&i.name, "uevent"), &sys(&i.name, "tun_flags")),
+            ipv4: i.ipv4.iter().map(|n| n.addr()).collect(),
+            name: i.name,
+        })
+        .collect()
+}
+
+/// Windows adapter names are GUIDs or whatever the user typed, so this goes
+/// by interface type and the driver's description.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_tunnel_adapter(if_type: u32, description: &str) -> bool {
+    const PPP: u32 = 23; // Windows' own VPN connections: IKEv2, L2TP, SSTP, PPTP.
+    const PROP_VIRTUAL: u32 = 53; // WireGuard, Wintun (Tailscale and others), OpenVPN DCO.
+    const TUNNEL: u32 = 131;
+    if if_type == PPP {
+        return true;
+    }
+    let d = description.to_ascii_lowercase();
+    // Virtual machines and containers, and Windows' IPv6 transition tunnels.
+    let other = ["hyper-v", "virtualbox", "vmware", "docker", "wsl", "teredo", "isatap", "6to4", "ip-https"];
+    if other.iter().any(|k| d.contains(k)) {
+        return false;
+    }
+    // TAP-style VPN drivers pretend to be Ethernet cards.
+    let vpn = ["vpn", "wireguard", "wintun", "tailscale", "anyconnect", "fortinet", "pangp", "cloudflare warp"];
+    matches!(if_type, PROP_VIRTUAL | TUNNEL) || d.starts_with("tap-") || vpn.iter().any(|k| d.contains(k))
+}
+
+/// Asks Windows itself: netdev leaves out adapters of type 53, which is what
+/// WireGuard and Wintun use.
+#[cfg(windows)]
+fn adapters() -> Vec<Adapter> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    unsafe fn text(p: *const u16) -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+    }
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16_384u32;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut result = ERROR_BUFFER_OVERFLOW;
+    // The list can grow between two calls.
+    for _ in 0..4 {
+        buf = vec![0; (size as usize).div_ceil(8)]; // u64 keeps the structs aligned
+        size = (buf.len() * 8) as u32;
+        result = unsafe { GetAdaptersAddresses(AF_INET as u32, flags, std::ptr::null(), buf.as_mut_ptr().cast(), &mut size) };
+        if result != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    if result != NO_ERROR {
+        return out;
+    }
+    // Every pointer in the list points into `buf`, which outlives the loop.
+    unsafe {
+        let mut next: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
+        while let Some(a) = next.as_ref() {
+            next = a.Next;
+            if a.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let mut ipv4 = Vec::new();
+            let mut addr = a.FirstUnicastAddress;
+            while let Some(u) = addr.as_ref() {
+                addr = u.Next;
+                if let Some(s) = u.Address.lpSockaddr.cast::<SOCKADDR_IN>().as_ref().filter(|s| s.sin_family == AF_INET) {
+                    ipv4.push(Ipv4Addr::from(s.sin_addr.S_un.S_addr.to_ne_bytes()));
+                }
+            }
+            out.push(Adapter {
+                name: text(a.FriendlyName),
+                ipv4,
+                tunnel: is_tunnel_adapter(a.IfType, &text(a.Description)),
+            });
+        }
+    }
+    out
+}
+
+/// This computer's address on the route to the internet. Connecting a UDP
+/// socket only picks the route; nothing is sent. The address must be a public
+/// one, because VPNs often leave private ranges out of the tunnel, or carry
+/// nothing else.
+fn internet_source() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:53").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+fn vpn_from(adapters: &[Adapter], source: Option<Ipv4Addr>) -> VpnStatus {
+    let tunnels = || adapters.iter().filter(|a| a.tunnel && !a.ipv4.is_empty());
+    let interface = source.and_then(|ip| tunnels().find(|a| a.ipv4.contains(&ip))).map(|a| a.name.clone());
+    VpnStatus {
+        active: interface.is_some(),
+        interface,
+        tunnels: tunnels().map(|a| a.name.clone()).collect(),
+    }
 }
 
 pub fn vpn_status() -> VpnStatus {
-    let default = netdev::get_default_interface().ok().map(|i| i.name);
-    let tunnels: Vec<String> = netdev::get_interfaces()
-        .into_iter()
-        .filter(|i| is_tunnel(&i.name) && !i.ipv4.is_empty())
-        .map(|i| i.name)
-        .collect();
-    let active = default.as_deref().is_some_and(is_tunnel);
-    VpnStatus {
-        active,
-        interface: default.filter(|d| is_tunnel(d)),
-        tunnels,
-    }
+    vpn_from(&adapters(), internet_source())
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -393,11 +516,84 @@ mod tests {
 
     #[test]
     fn parses_leak_test_reply() {
-        let body = r#"[{"ip":"203.0.113.204","country_name":"Australia","org":"Microplex Pty Ltd","type":"ip"},{"ip":"104.22.129.72","country_name":"Australia","org":"CloudFlare Inc","type":"dns"},{"ip":"DNS may be leaking.","type":"conclusion"}]"#;
+        let body = r#"[{"ip":"203.0.113.204","country_name":"Australia","org":"Example ISP Pty Ltd","type":"ip"},{"ip":"104.22.129.72","country_name":"Australia","org":"CloudFlare Inc","type":"dns"},{"ip":"DNS may be leaking.","type":"conclusion"}]"#;
         let r = parse_leak(body).unwrap();
-        assert_eq!(r.public.unwrap().org.as_deref(), Some("Microplex Pty Ltd"));
+        assert_eq!(r.public.unwrap().org.as_deref(), Some("Example ISP Pty Ltd"));
         assert_eq!(r.resolvers.len(), 1);
         assert_eq!(r.resolvers[0].org.as_deref(), Some("CloudFlare Inc"));
+    }
+
+    #[test]
+    fn recognises_vpn_adapters_on_windows() {
+        for (if_type, description) in [
+            (53, "WireGuard Tunnel"),
+            (53, "Wintun Userspace Tunnel"),
+            (53, "Tailscale Tunnel"),
+            (53, "NordLynx Tunnel"),
+            (53, "OpenVPN Data Channel Offload"),
+            (6, "TAP-Windows Adapter V9"),
+            (6, "TAP-ProtonVPN Windows Adapter V9"),
+            (6, "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64"),
+            (6, "PANGP Virtual Ethernet Adapter"),
+            (23, "Work"), // IKEv2: Windows describes it by the connection's name
+            (131, "Some Vendor Tunnel"),
+        ] {
+            assert!(is_tunnel_adapter(if_type, description), "{description}");
+        }
+        for (if_type, description) in [
+            (6, "Intel(R) Ethernet Connection I219-V"),
+            (71, "Intel(R) Wi-Fi 6 AX201 160MHz"),
+            (71, "Microsoft Wi-Fi Direct Virtual Adapter"),
+            (6, "Hyper-V Virtual Ethernet Adapter"),
+            (53, "Hyper-V Virtual Switch Extension Adapter"),
+            (6, "VirtualBox Host-Only Ethernet Adapter"),
+            (6, "VMware Virtual Ethernet Adapter for VMnet8"),
+            (6, "Bluetooth Device (Personal Area Network)"),
+            (24, "Software Loopback Interface 1"),
+            (131, "Teredo Tunneling Pseudo-Interface"),
+        ] {
+            assert!(!is_tunnel_adapter(if_type, description), "{description}");
+        }
+    }
+
+    #[test]
+    fn recognises_tunnels_on_macos_and_linux() {
+        for name in ["utun4", "ipsec0", "ppp0", "wg0-mullvad", "tun0", "tailscale0", "nordlynx", "proton0"] {
+            assert!(is_tunnel(name, "", ""), "{name}");
+        }
+        // Names anyone can choose: the kernel knows better.
+        assert!(is_tunnel("home", "DEVTYPE=wireguard\nINTERFACE=home\nIFINDEX=9\n", ""));
+        assert!(is_tunnel("CloudflareWARP", "INTERFACE=CloudflareWARP\n", "0x1001\n"));
+        for (name, uevent, flags) in [
+            ("en0", "", ""),
+            ("wlan0", "DEVTYPE=wlan\nINTERFACE=wlan0\n", ""),
+            ("docker0", "DEVTYPE=bridge\nINTERFACE=docker0\n", ""),
+            ("br-1f2e3d4c5b6a", "DEVTYPE=bridge\n", ""),
+            ("veth12ab", "INTERFACE=veth12ab\n", ""),
+            ("virbr0", "DEVTYPE=bridge\n", ""),
+            ("vboxnet0", "INTERFACE=vboxnet0\n", ""),
+            ("vnet0", "INTERFACE=vnet0\n", "0x5002\n"), // a virtual machine's TAP
+        ] {
+            assert!(!is_tunnel(name, uevent, flags), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_vpn_is_on_only_when_it_carries_internet_traffic() {
+        let adapter = |name: &str, ip: &str, tunnel| Adapter { name: name.into(), ipv4: ip.parse().into_iter().collect(), tunnel };
+        let list = [
+            adapter("Wi-Fi", "192.168.0.5", false),
+            adapter("Mullvad", "10.64.0.2", true),
+            adapter("Idle VPN", "", true),
+        ];
+        let on = vpn_from(&list, "10.64.0.2".parse().ok());
+        assert!(on.active);
+        assert_eq!(on.interface.as_deref(), Some("Mullvad"));
+        assert_eq!(on.tunnels, ["Mullvad"]);
+        let split = vpn_from(&list, "192.168.0.5".parse().ok());
+        assert!(!split.active && split.interface.is_none());
+        assert_eq!(split.tunnels, ["Mullvad"]);
+        assert!(!vpn_from(&list, None).active, "offline");
     }
 
     #[test]

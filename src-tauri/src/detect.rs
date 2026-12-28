@@ -3,7 +3,7 @@
 //! so each detector is unit-tested with hand-built packets.
 
 use crate::alerts::{AlertDraft, Severity};
-use crate::blocklist::Blocklist;
+use crate::blocklist::{listed_as, Blocklist};
 use crate::util::{fmt_mac, ipv4_of, is_private_ip, is_unicast_mac};
 use etherparse::{NetSlice, SlicedPacket, TransportSlice};
 use serde::Serialize;
@@ -67,6 +67,9 @@ pub struct Config {
     pub local_ips: HashSet<IpAddr>,
     pub gateway_ip: Option<Ipv4Addr>,
     pub gateway_mac: Option<String>,
+    /// The server this computer's own lease came from, so a rogue one is
+    /// recognised even when it's the first we hear from.
+    pub dhcp_server: Option<Ipv4Addr>,
 }
 
 const SCAN_WINDOW_MS: u64 = 15_000;
@@ -87,6 +90,9 @@ const DGA_NX_THRESHOLD: usize = 15;
 const DNS_REBIND_WINDOW_MS: u64 = 30 * 60_000;
 const SNI_LOG_DEDUP_MS: u64 = 10_000;
 const MAX_HOST_PORTS: usize = 12;
+/// Services NetWatch itself contacts on a timer (the hourly public-address
+/// lookup), so they don't count as malware checking in.
+const OWN_HOSTS: &[&str] = &["ipinfo.io"];
 const SUSPICIOUS_PORTS: &[(u16, &str)] = &[
     (23, "Telnet"),
     (1337, "backdoors"),
@@ -138,6 +144,7 @@ impl Analyzer {
     ) -> Self {
         let mut arp = HashMap::new();
         let gateway_mac_baseline = cfg.gateway_mac.clone();
+        let dhcp_server = cfg.dhcp_server;
         if let (Some(ip), Some(mac)) = (cfg.gateway_ip, &cfg.gateway_mac) {
             arp.insert(ip, (mac.clone(), now));
         }
@@ -155,7 +162,7 @@ impl Analyzer {
             arp,
             gateway_mac_baseline,
             arp_claims: HashMap::new(),
-            dhcp_server: None,
+            dhcp_server,
             syns: HashMap::new(),
             conn_starts: HashMap::new(),
             dns_tunnel: HashMap::new(),
@@ -168,6 +175,12 @@ impl Analyzer {
             packets: 0,
             last_snap: (now, 0, 0),
         }
+    }
+
+    /// Follows address changes: IPv6 privacy addresses are replaced every day
+    /// or so while capture runs.
+    pub fn set_local_ips(&mut self, ips: HashSet<IpAddr>) {
+        self.cfg.local_ips = ips;
     }
 
     fn is_local(&self, ip: &IpAddr) -> bool {
@@ -287,7 +300,7 @@ impl Analyzer {
                 severity: Severity::High,
                 kind: "c2_traffic",
                 key: remote.to_string(),
-                title: format!("Traffic with blocklisted server {remote}"),
+                title: format!("Traffic with {} {remote}", listed_as("server", listed.unwrap_or_default())),
                 detail: format!(
                     "This computer exchanged traffic with {}, which is on {}. Check Connections to see which app is talking to it.",
                     self.name_of(&remote),
@@ -501,7 +514,7 @@ impl Analyzer {
                 severity: Severity::High,
                 kind: "malicious_domain",
                 key: entry.clone(),
-                title: format!("Lookup of blocklisted domain {name}"),
+                title: format!("Lookup of {} {name}", listed_as("domain", source)),
                 detail: format!(
                     "{client} looked up {name}, which matches {entry} on {source}. Find the app that made the request in Connections, or scan that device for malware."
                 ),
@@ -551,7 +564,7 @@ impl Analyzer {
                 severity: Severity::High,
                 kind: "malicious_domain",
                 key: entry.clone(),
-                title: format!("HTTPS connection to blocklisted domain {sni}"),
+                title: format!("HTTPS connection to {} {sni}", listed_as("domain", source)),
                 detail: format!(
                     "This computer started a TLS handshake to {sni} ({dst}), which matches {entry} on {source} (detected via TLS SNI, even if DNS was encrypted). Check Connections to see which app made it."
                 ),
@@ -787,6 +800,9 @@ impl Analyzer {
     }
 
     fn track_beacon(&mut self, now: u64, dst: IpAddr, port: u16, out: &mut Vec<Event>) {
+        if self.dns_names.read().unwrap().get(&dst).is_some_and(|n| OWN_HOSTS.contains(&n.as_str())) {
+            return;
+        }
         let q = self.conn_starts.entry((dst, port)).or_default();
         // Deduplicate rapid TCP SYN retransmissions or parallel browser sockets.
         if q.back().is_some_and(|last| now.saturating_sub(*last) < BEACON_SYN_DEDUP_MS) {
@@ -1128,6 +1144,7 @@ mod tests {
                 local_ips: [IpAddr::from(ME)].into(),
                 gateway_ip: Some(GW.into()),
                 gateway_mac: Some(fmt_mac(&GW_MAC)),
+                dhcp_server: None,
             },
             Arc::new(RwLock::new(bl)),
             Arc::default(),
@@ -1350,6 +1367,35 @@ mod tests {
     }
 
     #[test]
+    fn a_rogue_dhcp_server_is_caught_even_when_heard_first() {
+        let mut a = analyzer();
+        a.dhcp_server = Some(GW.into());
+        let offer = |server: [u8; 4]| {
+            let p = dhcp(2, [0x00, 0x0c, 0x29, 1, 2, 3], [192, 168, 0, 77], &[(54, &server)]);
+            udp(server, [255; 4], 67, 68, &p)
+        };
+        let ev = a.process(1, &offer([192, 168, 0, 66]), 300);
+        assert_eq!((alerts(&ev)[0].kind, alerts(&ev)[0].key.as_str()), ("rogue_dhcp", "192.168.0.66"));
+        assert!(alerts(&a.process(2, &offer(GW), 300)).is_empty(), "the real server isn't the rogue");
+    }
+
+    #[test]
+    fn netwatchs_own_hourly_lookup_is_not_a_beacon() {
+        let ipinfo = [34, 117, 59, 81];
+        let run = |name: Option<&str>| {
+            let mut a = analyzer();
+            if let Some(n) = name {
+                a.dns_names.write().unwrap().insert(IpAddr::from(ipinfo), n.into());
+            }
+            let f = syn(ME, ipinfo, 50000, 443);
+            (0..12u64).flat_map(|i| a.process(i * 3_600_000, &f, 60)).filter(|e| matches!(e, Event::Alert(_))).count()
+        };
+        assert_eq!(run(Some("ipinfo.io")), 0);
+        assert!(run(None) > 0);
+        assert!(run(Some("ipinfo.io.evil.example")) > 0);
+    }
+
+    #[test]
     fn detects_beaconing_but_not_irregular_traffic() {
         let mut a = analyzer();
         let f = syn(ME, [203, 0, 113, 9], 50000, 443);
@@ -1393,6 +1439,27 @@ mod tests {
         assert_eq!(s.hosts.len(), 1);
         assert_eq!(s.hosts[0].ports, BTreeSet::from([443]));
         assert!(!s.hosts[0].lan);
+    }
+
+    #[test]
+    fn a_new_ipv6_address_keeps_counting() {
+        let syn6 = |src: Ipv6Addr, dport: u16| {
+            let dst: Ipv6Addr = "2001:db8:ffff::1".parse().unwrap();
+            let b = PacketBuilder::ethernet2([1; 6], [2; 6]).ipv6(src.octets(), dst.octets(), 64).tcp(50000, dport, 1, 1024).syn();
+            let mut buf = Vec::with_capacity(b.size(0));
+            b.write(&mut buf, &[]).unwrap();
+            buf
+        };
+        let old: Ipv6Addr = "2001:db8::a".parse().unwrap();
+        let new: Ipv6Addr = "2001:db8::b".parse().unwrap();
+        let mut a = analyzer();
+        a.set_local_ips([IpAddr::from(ME), old.into()].into());
+        a.process(0, &syn6(old, 443), 1_000);
+        assert!(a.process(0, &syn6(new, 4444), 500).is_empty(), "not known to be ours yet");
+        a.set_local_ips([IpAddr::from(ME), new.into()].into());
+        let e = a.process(0, &syn6(new, 4444), 500);
+        assert_eq!(alerts(&e)[0].kind, "suspicious_port");
+        assert_eq!(a.snapshot(1_000).total_tx, 1_500, "earlier totals stay");
     }
 
     fn tcp_payload(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {

@@ -1,10 +1,14 @@
 //! Reachability checks that need no special privileges: ICMP echo over an
 //! unprivileged datagram socket (macOS, and Linux when `ping_group_range`
-//! allows it), with a TCP fallback for devices that ignore ping.
+//! allows it) or the IP Helper API on Windows, with a TCP fallback for
+//! devices that ignore ping.
 
+#[cfg(not(windows))]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+#[cfg(not(windows))]
+use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,14 +16,18 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reply {
     pub rtt_ms: f32,
-    /// The reply's IP TTL, when the OS hands us the IP header (macOS does).
+    /// The reply's IP TTL, when the OS hands us the IP header or tells us (macOS and Windows do).
     pub ttl: Option<u8>,
 }
 
 /// Ports tried when a host ignores ping. A refused connection proves the host
 /// is up just as well as an accepted one.
 const TCP_PROBE_PORTS: &[u16] = &[80, 443, 62078, 22, 445, 7000, 8080, 5000];
+/// Ports the connection check tries when ping isn't allowed: ones that routers
+/// and public DNS servers answer on.
+const CONNECTION_PORTS: &[u16] = &[443, 53, 80];
 
+#[cfg_attr(windows, allow(dead_code))]
 fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for chunk in data.chunks(2) {
@@ -32,6 +40,7 @@ fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn echo_request(id: u16, seq: u16, token: u32) -> Vec<u8> {
     let mut p = vec![8, 0, 0, 0];
     p.extend(id.to_be_bytes());
@@ -45,6 +54,7 @@ fn echo_request(id: u16, seq: u16, token: u32) -> Vec<u8> {
 
 /// Parses an echo reply, with or without a leading IPv4 header. Returns the
 /// sequence number and TTL if the reply carries our token.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_reply(buf: &[u8], token: u32) -> Option<(u16, Option<u8>)> {
     let (icmp, ttl) = if buf.first().is_some_and(|b| b >> 4 == 4) && buf.len() >= 20 {
         let ihl = (buf[0] & 0x0f) as usize * 4;
@@ -63,6 +73,14 @@ fn parse_reply(buf: &[u8], token: u32) -> Option<(u16, Option<u8>)> {
 
 /// Pings every address (twice, for hosts that are slow to wake) and returns
 /// the ones that answered within `timeout`.
+#[cfg(windows)]
+pub fn ping_many(ips: &[Ipv4Addr], timeout: Duration) -> std::io::Result<HashMap<Ipv4Addr, Reply>> {
+    crate::sys_windows::ping_many(ips, timeout)
+}
+
+/// Pings every address (twice, for hosts that are slow to wake) and returns
+/// the ones that answered within `timeout`.
+#[cfg(not(windows))]
 pub fn ping_many(ips: &[Ipv4Addr], timeout: Duration) -> std::io::Result<HashMap<Ipv4Addr, Reply>> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -114,16 +132,32 @@ pub fn ping_many(ips: &[Ipv4Addr], timeout: Duration) -> std::io::Result<HashMap
 /// For hosts that ignore ping: tries a few common TCP ports in parallel and
 /// counts the host as up if any port accepts or actively refuses.
 pub fn tcp_probe_many(ips: &[Ipv4Addr], timeout: Duration) -> HashMap<Ipv4Addr, Reply> {
+    tcp_probe(ips, TCP_PROBE_PORTS, timeout, |_| true)
+}
+
+/// Stands in for ping in the connection check where ping isn't allowed. A TCP
+/// handshake takes one round trip, so its time is comparable.
+pub fn tcp_connection_check(ips: &[Ipv4Addr], timeout: Duration) -> HashMap<Ipv4Addr, Reply> {
+    tcp_probe(ips, CONNECTION_PORTS, timeout, refusal_counts)
+}
+
+/// A router may refuse connections on behalf of the internet while it's down,
+/// so only a refusal from this network proves that the host itself is there.
+fn refusal_counts(ip: Ipv4Addr) -> bool {
+    crate::util::is_private_ip(&ip.into())
+}
+
+fn tcp_probe(ips: &[Ipv4Addr], ports: &[u16], timeout: Duration, refusal_counts: fn(Ipv4Addr) -> bool) -> HashMap<Ipv4Addr, Reply> {
     let (tx, rx) = mpsc::channel();
     for &ip in ips {
-        for &port in TCP_PROBE_PORTS {
+        for &port in ports {
             let tx = tx.clone();
             thread::spawn(move || {
                 let t = Instant::now();
                 let addr = SocketAddr::from((ip, port));
                 let up = match TcpStream::connect_timeout(&addr, timeout) {
                     Ok(_) => true,
-                    Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+                    Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused && refusal_counts(ip),
                 };
                 if up {
                     let _ = tx.send((ip, t.elapsed()));
@@ -148,6 +182,7 @@ pub fn tcp_probe_many(ips: &[Ipv4Addr], timeout: Duration) -> HashMap<Ipv4Addr, 
     out
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn rand_u32() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -176,6 +211,18 @@ mod tests {
         with_ip.extend(&icmp);
         assert_eq!(parse_reply(&with_ip, token), Some((42, Some(57))));
         assert_eq!(parse_reply(&icmp, 1), None);
+    }
+
+    #[test]
+    fn only_a_refusal_from_this_network_proves_a_host_is_up() {
+        assert!(refusal_counts(Ipv4Addr::new(192, 168, 0, 1)));
+        assert!(!refusal_counts(Ipv4Addr::new(192, 0, 2, 1)));
+        // A listener answers; the refused port next to it doesn't matter.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ip = Ipv4Addr::LOCALHOST;
+        let up = tcp_probe(&[ip], &[l.local_addr().unwrap().port()], Duration::from_secs(2), |_| false);
+        assert!(up.contains_key(&ip));
+        drop(l);
     }
 
     /// Needs a LAN: `cargo test live_ -- --ignored --nocapture`

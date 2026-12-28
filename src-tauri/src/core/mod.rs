@@ -2,6 +2,7 @@
 //! listener, packet capture, the connection watcher and feed updates.
 
 mod audit;
+mod block;
 mod bluetooth;
 mod location;
 mod mini;
@@ -14,12 +15,12 @@ pub use location::LocationInfo;
 pub use mini::MiniSummary;
 pub use monitor::MonitorSnapshot;
 
-use crate::alerts::{Alert, AlertDraft, AlertLog, Severity};
+use crate::alerts::{self, Alert, AlertDraft, AlertLog, Mute, Severity};
 use crate::apps::AppTracker;
 use crate::settings::Settings;
 use crate::usage::UsageLog;
 use monitor::MonitorState;
-use crate::blocklist::{self, Blocklist, BlocklistInfo};
+use crate::blocklist::{self, Blocklist, BlocklistInfo, FeedStatus};
 use crate::capture::{self, CaptureStatus};
 use crate::conns::{self, Conn};
 use crate::detect::{self, Analyzer, DnsEntry, Event, TrafficSnapshot};
@@ -28,10 +29,10 @@ use crate::discovery::{self, MdnsInfo, SsdpInfo};
 use crate::net::{self, NetInfo};
 use crate::oui::{self, Oui};
 use crate::ping;
-use crate::store::{Device, DeviceStore};
+use crate::store::{Device, DeviceStore, HOLDER_FRESH_MS};
 use crate::util::{is_randomized_mac, now_ms};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +45,11 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const CONN_WATCH_INTERVAL: Duration = Duration::from_secs(15);
 /// How often to look for a network when NetWatch started without one.
 const NET_POLL: Duration = Duration::from_secs(5);
+/// How often to check that capture is alive and the network hasn't changed.
+const SUPERVISE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a DHCP answer from outside this network waits, to see whether
+/// this computer is simply moving to another one.
+const DHCP_SETTLE: Duration = Duration::from_secs(8);
 const VENDOR_DB_MAX_AGE_MS: u64 = 30 * 24 * 3_600_000;
 const DNS_LOG_LEN: usize = 500;
 const DEVICE_SAVE_INTERVAL_MS: u64 = 30_000;
@@ -72,18 +78,23 @@ pub struct Core {
     dns_pending: Mutex<Vec<DnsEntry>>,
     traffic: Mutex<TrafficSnapshot>,
     capture: Mutex<(CaptureStatus, Option<Arc<AtomicBool>>)>,
-    pending_mdns: Mutex<HashMap<Ipv4Addr, MdnsInfo>>,
+    pending_mdns: Mutex<PendingMdns>,
     mdns_sock: Mutex<Option<UdpSocket>>,
     mdns_generation: AtomicU64,
     sys: Mutex<sysinfo::System>,
     scanning: AtomicBool,
     feeds_updating: AtomicBool,
-    feeds_error: Mutex<Option<String>>,
-    /// Whether "new device" alerts are armed. Off until the first scan
-    /// finishes, so a fresh install doesn't alert on every existing device.
-    baseline: AtomicBool,
-    /// Whether join/leave alerts are armed (after the first presence check).
-    presence_armed: AtomicBool,
+    /// The last failed download per threat list, and the vendor database's.
+    feed_errors: Mutex<(HashMap<&'static str, String>, Option<String>)>,
+    /// Alerts the user doesn't want to see again (`muted.json`).
+    mutes: Mutex<Vec<Mute>>,
+    /// Held while comparing and restarting on a network change.
+    net_check: Mutex<()>,
+    /// The networks this computer has been on, and which ones have a baseline
+    /// that makes a newcomer worth an alert (`networks.json`).
+    networks: Mutex<presence::NetworkBook>,
+    /// Who was here at the last look, for join/leave alerts.
+    presence: Mutex<presence::PresenceWatch>,
     devices_dirty: AtomicBool,
     arp_memory: Mutex<discovery::ArpMemory>,
     settings: RwLock<Settings>,
@@ -108,8 +119,15 @@ pub struct Core {
 #[derive(Serialize, Clone)]
 pub struct FeedInfo {
     pub blocklist: BlocklistInfo,
+    /// The user's own alert entries, so the tables can show which are on it.
+    pub custom: Vec<String>,
+    /// Each threat list's own age and health.
+    pub lists: Vec<FeedStatus>,
+    /// Whether an abuse.ch Auth-Key is saved (never the key itself).
+    pub has_key: bool,
     pub vendors: usize,
     pub updating: bool,
+    /// Why the vendor database couldn't be refreshed, if it couldn't.
     pub error: Option<String>,
 }
 
@@ -118,6 +136,7 @@ pub struct Snapshot {
     pub net: Option<NetInfo>,
     pub devices: Vec<Device>,
     pub alerts: Vec<Alert>,
+    pub mutes: Vec<Mute>,
     pub capture: CaptureStatus,
     pub feeds: FeedInfo,
     pub traffic: TrafficSnapshot,
@@ -149,8 +168,7 @@ impl Core {
     pub fn new(app: AppHandle, dir: PathBuf) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         let mut store = DeviceStore::load(dir.join("devices.json"));
-        let baseline = !store.devices.is_empty();
-        tidy_store(&mut store);
+        let networks = presence::load_networks(&dir.join("networks.json"), &mut store, tidy_store);
         // Online flags on disk are from the last run; recompute them quietly.
         store.update_online(now_ms());
         let settings = Settings::load(&dir.join("settings.json"));
@@ -168,15 +186,17 @@ impl Core {
             dns_pending: Mutex::new(Vec::new()),
             traffic: Mutex::new(TrafficSnapshot::default()),
             capture: Mutex::new((CaptureStatus::Stopped, None)),
-            pending_mdns: Mutex::new(HashMap::new()),
+            pending_mdns: Mutex::default(),
             mdns_sock: Mutex::new(None),
             mdns_generation: AtomicU64::new(0),
             sys: Mutex::new(sysinfo::System::new()),
             scanning: AtomicBool::new(false),
             feeds_updating: AtomicBool::new(false),
-            feeds_error: Mutex::new(None),
-            baseline: AtomicBool::new(baseline),
-            presence_armed: AtomicBool::new(false),
+            feed_errors: Mutex::default(),
+            mutes: Mutex::new(monitor::load_json(&dir.join("muted.json"))),
+            net_check: Mutex::new(()),
+            networks: Mutex::new(networks),
+            presence: Mutex::default(),
             devices_dirty: AtomicBool::new(false),
             arp_memory: Mutex::default(),
             settings: RwLock::new(settings),
@@ -246,6 +266,9 @@ impl Core {
             }
         });
 
+        let core = self.clone();
+        thread::spawn(move || core.supervise_loop());
+
         self.start_presence();
         self.start_monitors();
         self.start_bluetooth();
@@ -310,17 +333,12 @@ impl Core {
         let net = self.net.read().unwrap().clone();
         let devices = self.store.lock().unwrap().list();
         let alerts = self.alerts.lock().unwrap().alerts.clone();
-        let forwards = monitor.router.mappings.as_deref().unwrap_or(&[]);
-        let device_risks = crate::risk::assess_all(
-            &devices,
-            &alerts,
-            forwards,
-            net.as_ref().and_then(|n| n.gateway_mac.as_deref()),
-        );
+        let device_risks = self.device_risks();
         Snapshot {
             net,
             devices,
             alerts,
+            mutes: self.mutes.lock().unwrap().clone(),
             capture: self.capture.lock().unwrap().0.clone(),
             feeds: self.feed_info(),
             traffic: self.traffic.lock().unwrap().clone(),
@@ -334,6 +352,16 @@ impl Core {
             location,
             device_risks,
         }
+    }
+
+    /// Every device's risk score. The only place the app works them out, so the
+    /// window, the map and incident reports always agree.
+    pub fn device_risks(&self) -> std::collections::BTreeMap<String, crate::risk::DeviceRisk> {
+        let gateway = self.net.read().unwrap().as_ref().and_then(|n| n.gateway_mac.clone());
+        let devices = self.store.lock().unwrap().list();
+        let alerts = self.alerts.lock().unwrap().alerts.clone();
+        let forwards = self.mon.lock().unwrap().router.mappings.clone().unwrap_or_default();
+        crate::risk::assess_all(&devices, &alerts, &forwards, gateway.as_deref())
     }
 
     fn refresh_net(&self) -> Option<NetInfo> {
@@ -350,6 +378,15 @@ impl Core {
         }
     }
 
+    /// The router of the network this computer is on right now, or `None` when
+    /// it isn't connected or has just moved. `net` alone can be some seconds
+    /// behind and outlives a lost connection.
+    fn connected_gateway(&self) -> Option<String> {
+        let known = self.net.read().unwrap().clone()?;
+        let now = net::default_net().ok()?;
+        known.gateway_mac.clone().filter(|_| same_network(&known, &now))
+    }
+
     fn in_subnet(&self, ip: Ipv4Addr) -> bool {
         self.net.read().unwrap().as_ref().is_some_and(|n| {
             let mask = u32::MAX.checked_shl(32 - n.prefix as u32).unwrap_or(0);
@@ -360,6 +397,9 @@ impl Core {
     // ------------------------------------------------------------ alerts
 
     pub fn alert(&self, draft: AlertDraft) {
+        if alerts::is_muted(&self.mutes.lock().unwrap(), draft.kind, &draft.key) {
+            return;
+        }
         let (alert, is_new) = {
             let mut log = self.alerts.lock().unwrap();
             let r = log.push(draft, now_ms());
@@ -371,6 +411,23 @@ impl Core {
             self.notify(&alert);
         }
         self.emit("alert", AlertEvent { alert, is_new });
+    }
+
+    /// Updates an alert already raised, quietly. False if there is none.
+    pub(crate) fn amend_alert(&self, kind: &str, key: &str, title: &str, detail: &str) -> bool {
+        let alert = {
+            let mut log = self.alerts.lock().unwrap();
+            let a = log.amend(kind, key, title.into(), detail.into(), now_ms());
+            if a.is_some() {
+                log.save();
+            }
+            a
+        };
+        let found = alert.is_some();
+        if let Some(alert) = alert {
+            self.emit("alert", AlertEvent { alert, is_new: false });
+        }
+        found
     }
 
     /// Shows a system notification for a new alert, if settings allow and the
@@ -412,7 +469,7 @@ impl Core {
             thread::sleep(Duration::from_secs(3));
             core.show_notification(
                 "Traffic monitoring needs access",
-                "NetWatch needs access to monitor traffic — click its menu-bar icon to grant it.",
+                crate::tray::ACCESS_HINT,
             );
         });
     }
@@ -428,13 +485,17 @@ impl Core {
             .iter()
             .filter(|a| !a.acknowledged && a.severity > Severity::Info)
             .count();
-        let down = self.monitor_snapshot_outage();
+        let down = self.connection_problem();
         let mut s = format!("{online} device{} online", if online == 1 { "" } else { "s" });
         if open > 0 {
             s += &format!(" · {open} alert{}", if open == 1 { "" } else { "s" });
         }
         if let Some(kind) = down {
-            s += if kind == "router" { " · router unreachable" } else { " · internet down" };
+            s += match kind.as_str() {
+                "router" => " · router unreachable",
+                "dns" => " · DNS isn't working",
+                _ => " · internet down",
+            };
         }
         s
     }
@@ -444,6 +505,43 @@ impl Core {
         log.acknowledge(id);
         log.save();
         self.emit("alerts", log.alerts.clone());
+    }
+
+    pub fn acknowledge_many(&self, ids: &[u64]) {
+        let mut log = self.alerts.lock().unwrap();
+        log.acknowledge_many(ids);
+        log.save();
+        self.emit("alerts", log.alerts.clone());
+    }
+
+    /// Stops alerts like this one (same kind, same thing) from now on, and
+    /// acknowledges the ones already open.
+    pub fn mute_alert(&self, id: u64) -> Result<(), String> {
+        let (mute, ids) = {
+            let log = self.alerts.lock().unwrap();
+            let a = log.alerts.iter().find(|a| a.id == id).ok_or("That alert is no longer in the log.")?;
+            let same = log.alerts.iter().filter(|b| b.kind == a.kind && b.key == a.key).map(|b| b.id);
+            let mute = Mute { kind: a.kind.clone(), key: a.key.clone(), title: a.title.clone(), since: now_ms() };
+            (mute, same.collect::<Vec<_>>())
+        };
+        self.change_mutes(|m| alerts::add_mute(m, mute).map(|_| ()))?;
+        self.acknowledge_many(&ids);
+        Ok(())
+    }
+
+    pub fn unmute(&self, kind: &str, key: &str) -> Result<(), String> {
+        self.change_mutes(|m| {
+            m.retain(|x| x.kind != kind || x.key != key);
+            Ok(())
+        })
+    }
+
+    fn change_mutes(&self, f: impl FnOnce(&mut Vec<Mute>) -> Result<(), String>) -> Result<(), String> {
+        let mut m = self.mutes.lock().unwrap();
+        f(&mut m)?;
+        monitor::save_json(&self.dir.join("muted.json"), &*m);
+        self.emit("mutes", m.clone());
+        Ok(())
     }
 
     pub fn clear_alerts(&self) {
@@ -477,7 +575,13 @@ impl Core {
         hostname: Option<String>,
         extra: impl FnOnce(&mut Device) -> bool,
     ) {
-        let gateway = self.net.read().unwrap().as_ref().and_then(|n| n.gateway_mac.clone());
+        let mut gateway = self.net.read().unwrap().as_ref().and_then(|n| n.gateway_mac.clone());
+        let ready = gateway.as_deref().is_some_and(|g| self.networks.lock().unwrap().is_ready(g));
+        // A newcomer may be a stranger on a network this computer moved to a
+        // moment ago. If so, leave it for the next sighting to place.
+        if ready && gateway.as_deref().is_some_and(|g| !self.store.lock().unwrap().knows_on(mac, g)) {
+            gateway = self.connected_gateway().filter(|g| Some(g) == gateway.as_ref());
+        }
         let mut store = self.store.lock().unwrap();
         let seen = store.observe(mac, ip, source, now_ms());
         // This computer's private Wi-Fi address differs per network; keep
@@ -485,6 +589,7 @@ impl Core {
         let mut changed = source == "self" && store.claim_self(mac);
         let dev = store.devices.get_mut(mac).expect("just observed");
         changed |= seen.changed | extra(dev);
+        let newcomer = gateway.as_ref().is_some_and(|g| dev.known_on.insert(g.clone()));
         if gateway.is_some() && dev.network != gateway {
             dev.network = gateway;
         }
@@ -496,10 +601,10 @@ impl Core {
             dev.hostname = Some(h);
             changed = true;
         }
-        if let Some(info) = self.pending_mdns.lock().unwrap().remove(&ip) {
+        if let Some(info) = self.pending_mdns.lock().unwrap().take(ip, now_ms()) {
             changed |= apply_mdns(dev, &info);
         }
-        let new_alert = (seen.is_new && self.baseline.load(Ordering::SeqCst) && !dev.trusted)
+        let new_alert = (newcomer && ready && !dev.trusted)
             .then(|| new_device_alert(dev));
         drop(store);
         self.devices_dirty.store(true, Ordering::SeqCst);
@@ -517,7 +622,7 @@ impl Core {
             return;
         }
         let mut store = self.store.lock().unwrap();
-        match store.by_ip_mut(ip) {
+        match store.sure_holder_mut(ip, now_ms()) {
             Some(dev) => {
                 if apply_mdns(dev, &info) {
                     drop(store);
@@ -525,11 +630,9 @@ impl Core {
                     self.emit_devices();
                 }
             }
-            None => {
-                let mut pending = self.pending_mdns.lock().unwrap();
-                let slot = pending.entry(ip).or_default();
-                merge_mdns(slot, info);
-            }
+            // Nobody is known to hold the address right now. Keep the details
+            // for whoever is seen there next.
+            None => self.pending_mdns.lock().unwrap().park(ip, info, now_ms()),
         }
     }
 
@@ -544,22 +647,43 @@ impl Core {
         Ok(())
     }
 
-    pub fn trust_all(&self) {
+    /// "Trust all": the devices the user was asked about.
+    pub fn trust_all(&self, macs: &[String]) {
         let mut store = self.store.lock().unwrap();
-        store.devices.values_mut().for_each(|d| d.trusted = true);
+        store.trust(macs);
         store.save();
         drop(store);
         self.emit_devices();
     }
 
-    pub fn forget_device(&self, mac: &str) {
+    /// Removes devices ("Forget device", "Clean up"). Returns how many went.
+    pub fn remove_devices(&self, macs: &[String]) -> usize {
         let mut store = self.store.lock().unwrap();
-        if let Some(key) = store.resolve(mac) {
-            store.devices.remove(&key);
-        }
+        let n = store.remove(macs);
         store.save();
         drop(store);
         self.emit_devices();
+        n
+    }
+
+    /// Puts back the devices removed last. Returns how many.
+    pub fn undo_remove(&self) -> usize {
+        let mut store = self.store.lock().unwrap();
+        let n = store.undo_remove();
+        store.save();
+        drop(store);
+        self.emit_devices();
+        n
+    }
+
+    /// The user says one of a device's addresses is a different device.
+    pub fn split_device(&self, mac: &str, alias: &str) -> Result<(String, String), String> {
+        let mut store = self.store.lock().unwrap();
+        let made = store.split(mac, alias)?;
+        store.save();
+        drop(store);
+        self.emit_devices();
+        Ok(made)
     }
 
     /// The user says two records are one device. Returns the surviving MAC.
@@ -592,11 +716,7 @@ impl Core {
     /// Pings one device a few times, for the "Ping now" button. Falls back
     /// to TCP probes where unprivileged ICMP isn't available. `None` = lost.
     pub fn ping_device(&self, mac: &str, count: usize) -> Result<Vec<Option<f32>>, String> {
-        let ip: Ipv4Addr = {
-            let store = self.store.lock().unwrap();
-            let key = store.resolve(mac).ok_or("unknown device")?;
-            store.devices[&key].ip.parse().map_err(|_| "device has no IPv4 address")?
-        };
+        let ip = self.store.lock().unwrap().address_of(mac)?;
         if !self.in_subnet(ip) {
             return Err("that device isn't on the network you're connected to".into());
         }
@@ -625,12 +745,7 @@ impl Core {
     }
 
     pub fn check_ports(self: &Arc<Self>, mac: String) -> Result<(), String> {
-        let ip: Ipv4Addr = {
-            let store = self.store.lock().unwrap();
-            let key = store.resolve(&mac).ok_or("unknown device")?;
-            let dev = &store.devices[&key];
-            dev.ip.parse().map_err(|_| "device has no IPv4 address")?
-        };
+        let ip = self.store.lock().unwrap().address_of(&mac)?;
         if !self.in_subnet(ip) && self.net.read().unwrap().as_ref().map(|n| n.ip) != Some(ip) {
             return Err("only devices on your own network can be checked".into());
         }
@@ -683,11 +798,7 @@ impl Core {
     fn run_scan(self: &Arc<Self>) -> Result<String, String> {
         let started = now_ms();
         self.emit_scan(true, "Reading network settings");
-        let previous = self.net.read().unwrap().clone();
-        let net = self.refresh_net().ok_or("Not connected to a network")?;
-        if previous.is_some_and(|p| p.ip != net.ip || p.interface != net.interface) {
-            self.restart_on_network_change();
-        }
+        let net = self.check_network().ok_or("Not connected to a network")?;
 
         if let Some(mac) = &net.mac {
             let host = sysinfo::System::host_name()
@@ -757,29 +868,32 @@ impl Core {
         }
 
         self.emit_scan(true, "Resolving names");
-        let unnamed: Vec<Ipv4Addr> = {
+        let unnamed: Vec<(Ipv4Addr, String)> = {
             let store = self.store.lock().unwrap();
             store
                 .devices
                 .values()
                 .filter(|d| d.last_seen >= started && d.hostname.is_none())
-                .filter_map(|d| d.ip.parse().ok())
+                .filter_map(|d| Some((d.ip.parse().ok()?, d.mac.clone())))
                 .collect()
         };
+        let ips: Vec<Ipv4Addr> = unnamed.iter().map(|(ip, _)| *ip).collect();
         if let Some(sock) = self.mdns_sock.lock().unwrap().as_ref() {
-            discovery::send_reverse_queries(sock, &unnamed);
+            discovery::send_reverse_queries(sock, &ips);
         }
-        let names = discovery::reverse_lookup(unnamed, Duration::from_secs(5));
+        let names = discovery::reverse_lookup(ips, Duration::from_secs(5));
         {
             let mut store = self.store.lock().unwrap();
-            for (ip, name) in names {
-                if let Some(d) = store.by_ip_mut(ip) {
-                    d.hostname.get_or_insert(name);
+            for (ip, mac) in &unnamed {
+                if let Some(name) = names.get(ip) {
+                    store.set_dns_name(mac, *ip, name.clone());
                 }
             }
             store.save();
         }
-        self.baseline.store(true, Ordering::SeqCst);
+        if let Some(gw) = self.connected_gateway().filter(|g| Some(g) == net.gateway_mac.as_ref()) {
+            self.network_scanned(&gw, started);
+        }
         self.update_presence();
         self.emit_devices();
 
@@ -796,7 +910,7 @@ impl Core {
 
     fn apply_ssdp(&self, info: SsdpInfo) {
         let mut store = self.store.lock().unwrap();
-        let Some(d) = store.by_ip_mut(info.ip) else { return };
+        let Some(d) = store.sure_holder_mut(info.ip, now_ms()) else { return };
         d.services.insert("upnp".into());
         if d.friendly_name.is_none() {
             d.friendly_name = info.friendly_name;
@@ -809,14 +923,77 @@ impl Core {
         }
     }
 
+    /// Re-reads the network settings, restarting what's tied to the old
+    /// network when this computer has moved to another one.
+    fn check_network(self: &Arc<Self>) -> Option<NetInfo> {
+        let _one_at_a_time = self.net_check.lock().unwrap();
+        let previous = self.net.read().unwrap().clone();
+        let net = self.refresh_net()?;
+        if previous.is_some_and(|p| net_changed(&p, &net)) {
+            self.restart_on_network_change();
+        }
+        Some(net)
+    }
+
     fn restart_on_network_change(self: &Arc<Self>) {
         self.reset_router();
         self.start_mdns();
-        let running = matches!(self.capture.lock().unwrap().0, CaptureStatus::Running { .. });
-        if running {
+        let wanted = wanted_on_new_network(&self.capture.lock().unwrap().0);
+        if wanted {
             self.stop_capture();
             self.start_capture();
         }
+    }
+
+    /// Notices a network change within seconds rather than at the next scan,
+    /// and restarts capture after an error, waiting longer each time.
+    fn supervise_loop(self: &Arc<Self>) {
+        let mut retry = CaptureRetry::default();
+        loop {
+            thread::sleep(SUPERVISE_INTERVAL);
+            if let Ok(n) = net::default_net() {
+                self.note_place(&n);
+                let changed = self.net.read().unwrap().as_ref().is_some_and(|p| net_changed(p, &n) || addresses_changed(p, &n));
+                if changed {
+                    self.check_network();
+                }
+            }
+            let status = self.capture.lock().unwrap().0.clone();
+            if retry.due(&status, now_ms()) {
+                self.start_capture();
+            }
+        }
+    }
+
+    /// A DHCP server that isn't on this network answered. That is either a
+    /// rogue server or this computer joining another network, whose server it
+    /// then uses. Waits to see which before alerting.
+    fn settle_rogue_dhcp(self: &Arc<Self>, server: Ipv4Addr, draft: AlertDraft) {
+        let core = self.clone();
+        thread::spawn(move || {
+            thread::sleep(DHCP_SETTLE);
+            let moved = core.check_network().is_some_and(|n| core.in_subnet(server) || n.gateway_ip == Some(server));
+            if !moved {
+                core.alert(draft);
+            }
+        });
+    }
+
+    fn is_own_ip(&self, ip: Ipv4Addr) -> bool {
+        self.net.read().unwrap().as_ref().is_some_and(|n| n.ip == ip)
+    }
+
+    /// Something claimed this computer's address. macOS changes its private
+    /// Wi-Fi address now and then, so first check it wasn't this computer
+    /// announcing itself with a new one.
+    fn settle_own_ip_claim(self: &Arc<Self>, draft: AlertDraft) {
+        let core = self.clone();
+        thread::spawn(move || {
+            let mac = core.check_network().and_then(|n| n.mac);
+            if !mac.is_some_and(|m| claimed_by(&draft, &m)) {
+                core.alert(draft);
+            }
+        });
     }
 
     fn start_mdns(self: &Arc<Self>) {
@@ -869,18 +1046,20 @@ impl Core {
                         local_ips: net.local_ips.iter().copied().collect(),
                         gateway_ip: net.gateway_ip,
                         gateway_mac: net.gateway_mac.clone(),
+                        dhcp_server: net.lease.as_ref().and_then(|l| l.server.as_ref()).and_then(|s| s.parse().ok()),
                     },
                     self.blocklist.clone(),
                     self.dns_names.clone(),
                     now_ms(),
                 );
                 let stop = Arc::new(AtomicBool::new(false));
-                let (on_events, on_tick, on_exit) = (self.clone(), self.clone(), self.clone());
+                let (own_ips, on_events, on_tick, on_exit) = (self.clone(), self.clone(), self.clone(), self.clone());
                 let exit_stop = stop.clone();
                 match capture::start(
                     net.ip,
                     analyzer,
                     stop.clone(),
+                    move || own_ips.net.read().unwrap().as_ref().and_then(|n| current_ips(n, net.ip)),
                     move |events| on_events.on_capture_events(events),
                     move |snap| on_tick.on_traffic(snap),
                     move |err| on_exit.on_capture_exit(&exit_stop, err),
@@ -938,10 +1117,14 @@ impl Core {
         }
     }
 
-    fn on_capture_events(&self, events: Vec<Event>) {
+    fn on_capture_events(self: &Arc<Self>, events: Vec<Event>) {
         for e in events {
             match e {
-                Event::Alert(d) => self.alert(d),
+                Event::Alert(d) => match d.key.parse::<Ipv4Addr>() {
+                    Ok(server) if d.kind == "rogue_dhcp" && !self.in_subnet(server) => self.settle_rogue_dhcp(server, d),
+                    Ok(ip) if d.kind == "arp_spoof" && self.is_own_ip(ip) => self.settle_own_ip_claim(d),
+                    _ => self.alert(d),
+                },
                 Event::Device {
                     mac,
                     ip,
@@ -997,19 +1180,29 @@ impl Core {
             let bl = self.blocklist.read().unwrap();
             conns::list(&mut self.sys.lock().unwrap(), &names, &bl)?
         };
+        let own = |ip: &str| {
+            let bl = self.blocklist.read().unwrap();
+            ip.parse().ok().and_then(|ip| bl.match_ip(&ip)) == Some(blocklist::CUSTOM_SOURCE)
+        };
         for c in list.iter().filter(|c| c.flagged) {
             let who = c.process.clone().unwrap_or_else(|| "A process".into());
             let remote = c.remote_ip.clone().unwrap_or_default();
+            let own = own(&remote);
             self.alert(AlertDraft {
                 severity: Severity::High,
                 kind: "c2_connection",
                 key: format!("{who}->{remote}"),
-                title: format!("{who} is connected to a blocklisted server"),
+                title: format!("{who} is connected to a {}", if own { "server on your alert list" } else { "blocklisted server" }),
                 detail: format!(
-                    "{who} (pid {}) has a {} connection to {remote}:{}, which is on a botnet or malware blocklist (see Settings). Consider quitting it and running a malware scan.",
+                    "{who} (pid {}) has a {} connection to {remote}:{}, which is on {}.",
                     c.pid.map_or("?".into(), |p| p.to_string()),
                     c.proto,
-                    c.remote_port.unwrap_or(0)
+                    c.remote_port.unwrap_or(0),
+                    if own {
+                        "your alert list. NetWatch raises this alert because you asked for it; nothing is blocked"
+                    } else {
+                        "a botnet or malware blocklist (see Settings). Consider quitting it and running a malware scan"
+                    }
                 ),
             });
         }
@@ -1019,11 +1212,15 @@ impl Core {
     // ------------------------------------------------------------ feeds
 
     pub fn feed_info(&self) -> FeedInfo {
+        let (errors, vendor_error) = self.feed_errors.lock().unwrap().clone();
         FeedInfo {
             blocklist: self.blocklist.read().unwrap().info(),
+            custom: self.blocklist.read().unwrap().custom_entries(),
+            lists: blocklist::status(&self.dir, &errors),
+            has_key: blocklist::auth_key(&self.dir).is_some(),
             vendors: self.oui.read().unwrap().entries,
             updating: self.feeds_updating.load(Ordering::SeqCst),
-            error: self.feeds_error.lock().unwrap().clone(),
+            error: vendor_error,
         }
     }
 
@@ -1044,26 +1241,39 @@ impl Core {
         self.emit("feeds", self.feed_info());
         let core = self.clone();
         thread::spawn(move || {
-            let mut errors = Vec::new();
             if force || blocklist_stale {
-                if let Err(e) = blocklist::download(&core.dir, force) {
-                    errors.push(e);
+                for (id, result) in blocklist::download(&core.dir, force) {
+                    let mut errors = core.feed_errors.lock().unwrap();
+                    match result {
+                        Ok(()) => errors.0.remove(id),
+                        Err(e) => errors.0.insert(id, e),
+                    };
                 }
                 *core.blocklist.write().unwrap() = Blocklist::load(&core.dir);
             }
             if force || vendors_stale {
-                match oui::download(&manuf) {
+                let error = match oui::download(&manuf) {
                     Ok(_) => {
                         *core.oui.write().unwrap() = Oui::load(&manuf);
                         core.fill_vendors();
+                        None
                     }
-                    Err(e) => errors.push(e),
-                }
+                    Err(e) => Some(e),
+                };
+                core.feed_errors.lock().unwrap().1 = error;
             }
-            *core.feeds_error.lock().unwrap() = (!errors.is_empty()).then(|| errors.join("; "));
             core.feeds_updating.store(false, Ordering::SeqCst);
             core.emit("feeds", core.feed_info());
         });
+    }
+
+    /// Saves (or, when empty, removes) the abuse.ch key and fetches ThreatFox with it.
+    pub fn set_feed_key(self: &Arc<Self>, key: &str) -> Result<(), String> {
+        blocklist::set_auth_key(&self.dir, key)?;
+        self.feed_errors.lock().unwrap().0.remove("threatfox");
+        self.emit("feeds", self.feed_info());
+        self.update_feeds(false);
+        Ok(())
     }
 
     fn fill_vendors(&self) {
@@ -1258,6 +1468,86 @@ impl Core {
     }
 }
 
+/// Decides when to restart capture after an error: after 10 seconds, then
+/// twice as long each time, up to 5 minutes. Missing permission and capture
+/// the user stopped are left alone.
+#[derive(Default)]
+struct CaptureRetry {
+    tries: u32,
+    next: Option<u64>,
+    running_since: Option<u64>,
+}
+
+impl CaptureRetry {
+    const FIRST_MS: u64 = 10_000;
+    const MAX_MS: u64 = 5 * 60_000;
+    /// Running this long counts as recovered.
+    const SETTLED_MS: u64 = 60_000;
+
+    fn due(&mut self, status: &CaptureStatus, now: u64) -> bool {
+        if !matches!(status, CaptureStatus::Error { .. }) {
+            self.next = None;
+            if !matches!(status, CaptureStatus::Running { .. }) {
+                *self = Self::default();
+            } else if now.saturating_sub(*self.running_since.get_or_insert(now)) >= Self::SETTLED_MS {
+                self.tries = 0;
+            }
+            return false;
+        }
+        self.running_since = None;
+        let wait = (Self::FIRST_MS << self.tries.min(5)).min(Self::MAX_MS);
+        if now < *self.next.get_or_insert(now + wait) {
+            return false;
+        }
+        self.tries += 1;
+        self.next = None;
+        true
+    }
+}
+
+/// An address that can't be read for a moment isn't a change.
+fn net_changed(was: &NetInfo, now: &NetInfo) -> bool {
+    let new_mac = matches!((&was.mac, &now.mac), (Some(a), Some(b)) if a != b);
+    was.ip != now.ip || was.interface != now.interface || new_mac
+}
+
+/// Whether `now` is still the network `known` describes. A router whose MAC
+/// address can't be read for a moment isn't a different one.
+fn same_network(known: &NetInfo, now: &NetInfo) -> bool {
+    !net_changed(known, now)
+        && known.gateway_ip == now.gateway_ip
+        && (now.gateway_mac.is_none() || known.gateway_mac == now.gateway_mac)
+}
+
+/// IPv6 addresses come and go on the same network. Capture only needs to know
+/// the new ones; restarting it would lose the totals.
+fn addresses_changed(was: &NetInfo, now: &NetInfo) -> bool {
+    let set = |n: &NetInfo| n.local_ips.iter().copied().collect::<HashSet<_>>();
+    set(was) != set(now)
+}
+
+/// This computer's addresses, if it's still on the network where capture
+/// started with `captured`. If not, capture is about to be restarted.
+fn current_ips(net: &NetInfo, captured: Ipv4Addr) -> Option<HashSet<IpAddr>> {
+    (net.ip == captured).then(|| net.local_ips.iter().copied().collect())
+}
+
+/// Whether capture should start again on another network. Capture that failed
+/// (often because the old network went away) or couldn't read a VPN tunnel
+/// gets another go. Capture the user stopped, or that needs them to act, doesn't.
+fn wanted_on_new_network(status: &CaptureStatus) -> bool {
+    matches!(
+        status,
+        CaptureStatus::Running { .. } | CaptureStatus::Error { .. } | CaptureStatus::Unavailable { this_network: true, .. }
+    )
+}
+
+/// Whether the sender of an address claim was `mac`. The alert text also names
+/// this computer's own address, so only the sender's position counts.
+fn claimed_by(draft: &AlertDraft, mac: &str) -> bool {
+    draft.detail.contains(&format!("from {mac} claims"))
+}
+
 /// A known device's DHCP fingerprint changed: its MAC address may now be
 /// used by a different device (MAC cloning gets past MAC filtering and
 /// inherits the original's trust). OS updates also change fingerprints, so
@@ -1322,6 +1612,7 @@ fn tidy_store(store: &mut DeviceStore) {
 
 /// The names this computer advertises on the network.
 fn own_names() -> Vec<String> {
+    #[allow(unused_mut)] // only macOS adds to it
     let mut names: Vec<String> = sysinfo::System::host_name()
         .map(|h| h.trim_end_matches(".local").to_string())
         .into_iter()
@@ -1336,6 +1627,25 @@ fn own_names() -> Vec<String> {
         }
     }
     names
+}
+
+/// mDNS details from addresses with no known device yet. They're only good
+/// for a short while: the next device seen there may be a different one.
+#[derive(Default)]
+struct PendingMdns(HashMap<Ipv4Addr, (u64, MdnsInfo)>);
+
+impl PendingMdns {
+    fn park(&mut self, ip: Ipv4Addr, info: MdnsInfo, now: u64) {
+        self.0.retain(|_, (ts, _)| now.saturating_sub(*ts) < HOLDER_FRESH_MS);
+        // Keeps the first time, so repeated announcements can't mix the
+        // details of two devices indefinitely.
+        merge_mdns(&mut self.0.entry(ip).or_insert_with(|| (now, MdnsInfo::default())).1, info);
+    }
+
+    fn take(&mut self, ip: Ipv4Addr, now: u64) -> Option<MdnsInfo> {
+        let (ts, info) = self.0.remove(&ip)?;
+        (now.saturating_sub(ts) < HOLDER_FRESH_MS).then_some(info)
+    }
 }
 
 fn merge_mdns(into: &mut MdnsInfo, from: MdnsInfo) {
@@ -1426,6 +1736,117 @@ fn new_device_alert(d: &Device) -> AlertDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_computers_own_claim_is_dropped() {
+        let draft = AlertDraft {
+            severity: Severity::High,
+            kind: "arp_spoof",
+            key: "192.168.0.5".into(),
+            title: String::new(),
+            detail: "An ARP request from ba:00:00:00:00:01 claims this computer's IP address 192.168.0.5 (normally 52:00:00:00:00:02).".into(),
+        };
+        assert!(claimed_by(&draft, "ba:00:00:00:00:01"), "our new private address");
+        assert!(!claimed_by(&draft, "52:00:00:00:00:02"), "a real attacker must still alert");
+    }
+
+    #[test]
+    fn a_similar_address_on_another_router_is_another_network() {
+        let net = |gateway_mac: Option<&str>| NetInfo {
+            interface: "en0".into(),
+            ip: Ipv4Addr::new(192, 168, 1, 23),
+            prefix: 24,
+            mac: Some("02:00:00:00:00:01".into()),
+            gateway_ip: Some(Ipv4Addr::new(192, 168, 1, 1)),
+            gateway_mac: gateway_mac.map(String::from),
+            local_ips: vec![],
+            dns_servers: vec![],
+            lease: None,
+        };
+        let home = net(Some("02:00:00:00:00:aa"));
+        assert!(same_network(&home, &home) && same_network(&home, &net(None)));
+        assert!(!same_network(&home, &net(Some("02:00:00:00:00:bb"))));
+        assert!(!same_network(&home, &NetInfo { interface: "utun3".into(), ..home.clone() }));
+    }
+
+    #[test]
+    fn details_heard_before_a_device_is_known_expire() {
+        let ip = Ipv4Addr::new(192, 168, 0, 50);
+        let info = |h: &str| MdnsInfo { ip: Some(ip), hostname: Some(h.into()), ..Default::default() };
+        let mut p = PendingMdns::default();
+        p.park(ip, info("old-tv"), 0);
+        assert_eq!(p.take(ip, 1_000).unwrap().hostname.as_deref(), Some("old-tv"));
+        assert!(p.take(ip, 1_000).is_none(), "used once");
+        // The old TV left; another device gets the address an hour later.
+        p.park(ip, info("old-tv"), 0);
+        assert!(p.take(ip, 3_600_000).is_none());
+        // Announcements from the newcomer don't mix with the expired ones.
+        p.park(ip, info("old-tv"), 0);
+        p.park(ip, info("new-phone"), 3_600_000);
+        assert_eq!(p.take(ip, 3_601_000).unwrap().hostname.as_deref(), Some("new-phone"));
+    }
+
+    #[test]
+    fn capture_comes_back_after_a_vpn_but_not_when_it_needs_the_user() {
+        let m = String::new;
+        let tunnel = CaptureStatus::Unavailable { message: m(), this_network: true };
+        let no_npcap = CaptureStatus::Unavailable { message: m(), this_network: false };
+        for s in [&tunnel, &CaptureStatus::Error { message: m() }, &CaptureStatus::Running { interface: m() }] {
+            assert!(wanted_on_new_network(s), "{s:?}");
+        }
+        for s in [&no_npcap, &CaptureStatus::Stopped, &CaptureStatus::NeedsPermission { message: m() }] {
+            assert!(!wanted_on_new_network(s), "{s:?}");
+        }
+        // While the VPN stays on, nothing keeps trying.
+        let mut r = CaptureRetry::default();
+        assert!((0..100).all(|i| !r.due(&tunnel, i * 10_000)));
+        // The window sees the same fields as before.
+        assert_eq!(serde_json::to_value(&tunnel).unwrap(), serde_json::json!({"state": "unavailable", "message": ""}));
+    }
+
+    #[test]
+    fn a_new_ipv6_address_is_followed_without_a_restart() {
+        let net = |ip: &str, more: &[&str]| NetInfo {
+            interface: "en0".into(),
+            ip: ip.parse().unwrap(),
+            prefix: 24,
+            mac: None,
+            gateway_ip: None,
+            gateway_mac: None,
+            local_ips: std::iter::once(ip).chain(more.iter().copied()).map(|a| a.parse().unwrap()).collect(),
+            dns_servers: vec![],
+            lease: None,
+        };
+        let was = net("192.168.0.5", &["2001:db8::a", "2001:db8::b"]);
+        assert!(!addresses_changed(&was, &net("192.168.0.5", &["2001:db8::b", "2001:db8::a"])), "order doesn't matter");
+        let now = net("192.168.0.5", &["2001:db8::b", "2001:db8::c"]);
+        assert!(addresses_changed(&was, &now) && !net_changed(&was, &now));
+        assert!(current_ips(&now, was.ip).unwrap().contains(&"2001:db8::c".parse::<IpAddr>().unwrap()));
+        assert_eq!(current_ips(&net("10.0.0.5", &[]), was.ip), None, "another network");
+    }
+
+    #[test]
+    fn capture_restarts_after_errors_with_longer_waits() {
+        let err = CaptureStatus::Error { message: "down".into() };
+        let run = CaptureStatus::Running { interface: "en0".into() };
+        let mut r = CaptureRetry::default();
+        let mut attempts = Vec::new();
+        for t in (0..1_000_000).step_by(10_000) {
+            if r.due(&err, t) {
+                attempts.push(t / 1000);
+            }
+        }
+        assert_eq!(attempts[..4], [10, 40, 90, 180]);
+        assert!(attempts.windows(2).all(|w| w[1] - w[0] <= 310), "{attempts:?}");
+        // A minute of healthy capture starts the waits over.
+        assert!(!r.due(&run, 2_000_000) && !r.due(&run, 2_060_000));
+        assert!(!r.due(&err, 2_070_000));
+        assert!(r.due(&err, 2_080_000));
+        // Never for missing permission, or when the user stopped it.
+        for s in [CaptureStatus::Stopped, CaptureStatus::NeedsPermission { message: String::new() }] {
+            assert!((0..100).all(|i| !r.due(&s, 3_000_000 + i * 10_000)));
+        }
+    }
 
     #[test]
     fn identity_change_flags_trusted_devices_whose_fingerprint_changes() {

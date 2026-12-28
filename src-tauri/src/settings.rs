@@ -30,10 +30,11 @@ pub struct Settings {
     pub daily_summary: bool,
     /// "light" (default), "dark" or "system".
     pub theme: String,
-    /// Start quietly in the menu bar when you log in. Only the installed
-    /// macOS app registers a login item; dev builds never touch it.
+    /// Start quietly in the menu bar or tray when you log in. Only the
+    /// installed app registers a login item; dev builds never touch it.
     pub launch_at_login: bool,
-    /// Text beside the menu-bar icon: "off", "speed" or "devices".
+    /// Text beside the menu-bar or tray icon (its tooltip on Windows): "off",
+    /// "speed" or "devices".
     pub tray_text: String,
     /// Weekly check of the open ports on every device on the network.
     pub port_audit: bool,

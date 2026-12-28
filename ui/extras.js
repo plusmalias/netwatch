@@ -31,51 +31,6 @@ const onNetwork = (d, net) => d.is_self || d.network === net || (d.network == nu
 
 // ------------------------------------------------------------------ device risk
 
-const SENSITIVE_PORTS = new Set([22, 139, 445, 554, 1883, 6379, 37777]);
-
-function alertMatchesDevice(a, d) {
-  const k = a.key || "";
-  const hit = (id) => !!id && (k === id || k.startsWith(`${id}:`) || k.endsWith(`->${id}`));
-  return hit(d.mac) || hit(d.ip) || (d.aliases || []).some(hit);
-}
-
-// How much attention a device deserves, from what NetWatch has seen of it.
-// Mirrors src-tauri/src/risk.rs. Returns { score 0–100, level none|low|medium|high, reasons: [text] }.
-function deviceRisk(d) {
-  if (d.is_self) return { score: 0, level: "none", reasons: [] };
-  let score = 0;
-  const reasons = [];
-  const add = (pts, why) => { score += pts; reasons.push(why); };
-  const banners = d.port_banners || {};
-  for (const p of d.open_ports || []) {
-    const label = PORT_LABEL[p] ? `${PORT_LABEL[p]} (port ${p})` : `Port ${p}`;
-    const banner = banners[p] ? ` — ${banners[p]}` : "";
-    if (RISKY_PORTS.has(p)) add(35, `${label}${banner} is open; it's often unencrypted or a common target`);
-    else if (SENSITIVE_PORTS.has(p)) add(10, `${label}${banner} accepts connections`);
-  }
-  const forwards = (state.router?.mappings || []).filter((m) => m.internal_client === d.ip && onNetwork(d, currentNetwork()));
-  if (forwards.length) {
-    add(30, `Reachable from the internet through ${forwards.length} port forward${forwards.length > 1 ? "s" : ""} (${forwards.map((m) => `${m.protocol} ${m.external_port}`).join(", ")})`);
-    if (forwards.some((m) => RISKY_PORTS.has(m.internal_port) || RISKY_PORTS.has(m.external_port) || SENSITIVE_PORTS.has(m.internal_port) || SENSITIVE_PORTS.has(m.external_port))) {
-      add(20, "A port forward exposes a sensitive or remote-access service directly to the internet");
-    }
-  }
-  for (const a of openAlerts().filter((a) => alertMatchesDevice(a, d))) {
-    if (a.severity === "high") add(30, a.title);
-    else if (a.severity === "medium" && a.kind === "identity_change") add(25, a.title);
-    else if (a.severity === "medium") add(15, a.title);
-    else add(5, a.title);
-  }
-  if (!d.trusted && !d.is_gateway) add(15, "Not marked as trusted yet");
-  if (!d.label && !d.hostname && !d.friendly_name && !d.vendor && !d.model && !Object.keys(banners).length) {
-    if (!d.trusted && isRandomMac(d.mac)) add(15, "Unidentified device using a private MAC address");
-    else add(10, "NetWatch couldn't identify it");
-  }
-  score = Math.min(100, score);
-  const level = score >= 50 ? "high" : score >= 20 ? "medium" : score > 0 ? "low" : "none";
-  return { score, level, reasons };
-}
-
 const RISK_WORD = { none: "No concerns", low: "Low", medium: "Worth a look", high: "High" };
 
 function riskiestHtml(limit = 6) {
@@ -109,7 +64,7 @@ function healthScore() {
   if (state.outage) take(30, "The internet is down right now", "network");
   const outs = state.outages.filter((o) => o.start > Date.now() - 86_400_000).length;
   take(Math.min(20, outs * 5), `${outs} outage${outs > 1 ? "s" : ""} in the last 24 hours`, "history");
-  const open = openAlerts();
+  const open = openGroups();
   const high = open.filter((a) => a.severity === "high").length;
   const med = open.filter((a) => a.severity === "medium").length;
   take(Math.min(30, high * 10), `${high} high-severity alert${high > 1 ? "s" : ""} open`, "alerts");
@@ -147,12 +102,12 @@ function renderScorePanel() {
   if (!el) return;
   const { score, level, parts } = healthScore();
   const word = level === "good" ? "Healthy" : level === "warn" ? "Needs a little attention" : "Needs attention";
-  el.innerHTML = `
+  section(el).innerHTML = `
     <div class="panel-head"><h2>Network health</h2><span class="muted small">connection, alerts, security and devices</span></div>
     <div class="score-wrap">${gaugeSvg(score, level)}
       <div class="grow"><div class="score-word">${word}</div>
         ${parts.length
-          ? `<ul class="score-parts">${parts.slice(0, 5).map((p) => `<li class="click" data-goto="${p.goto}"><span>${esc(p.why)}</span><b>−${p.pts}</b></li>`).join("")}</ul>`
+          ? `<ul class="score-parts" role="group">${parts.slice(0, 5).map((p) => `<li class="click" data-goto="${p.goto}"><span>${esc(p.why)}</span><b>−${p.pts}</b></li>`).join("")}</ul>`
           : `<p class="muted">Nothing is costing points right now.</p>`}
       </div></div>`;
 }
@@ -194,10 +149,7 @@ function readinessHtml() {
 }
 
 function renderReadiness() {
-  for (const id of ["#ov-ready", "#net-ready"]) {
-    const el = $(id);
-    if (el) el.innerHTML = readinessHtml();
-  }
+  section("#ov-ready").innerHTML = readinessHtml();
 }
 
 // ------------------------------------------------------------------ best time heatmap
@@ -223,7 +175,7 @@ function renderHeatmap() {
     if (p.loss != null) c.loss = Math.max(c.loss, p.loss);
   }
   const vals = cells.flat().filter((c) => c.n).map((c) => (heat.metric === "latency" ? c.lat / c.n : c.loss));
-  if (!vals.length) { el.innerHTML = `<div class="empty">Not enough history yet. NetWatch needs a few days of checks to show patterns.</div>`; return; }
+  if (!vals.length) { section(el).innerHTML = `<div class="empty">Not enough history yet. NetWatch needs a few days of checks to show patterns.</div>`; return; }
   const lo = Math.min(...vals), hi = Math.max(...vals);
   const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   let best = null;
@@ -239,7 +191,7 @@ function renderHeatmap() {
     }).join("")}</div>`;
   });
   const axis = `<div class="heat-row axis"><span></span>${Array.from({ length: 12 }, (_, i) => `<b>${i % 3 === 0 ? `${i * 2}:00` : ""}</b>`).join("")}</div>`;
-  el.innerHTML = `${best ? `<p class="heat-best">Best time for big downloads and updates: <b>${["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"][best.di]} ${best.h}:00–${best.h + 2}:00</b></p>` : ""}
+  section(el).innerHTML = `${best ? `<p class="heat-best">Best time for big downloads and updates: <b>${["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"][best.di]} ${best.h}:00–${best.h + 2}:00</b></p>` : ""}
     <div class="heat">${rows}${axis}</div>
     <div class="heat-scale"><span>${heat.metric === "latency" ? fmtMs(lo) : `${lo.toFixed(1)}%`}</span><i></i><span>${heat.metric === "latency" ? fmtMs(hi) : `${hi.toFixed(1)}%`}</span></div>`;
 }
@@ -292,9 +244,156 @@ async function mergeDevices(mac) {
   const other = $("#merge-with")?.value;
   if (!other) return;
   const a = state.devices.find((x) => x.mac === mac), b = state.devices.find((x) => x.mac === other);
-  if (!confirm(`Merge "${deviceName(b)}" into "${deviceName(a)}"? Their history, names, notes and tags are combined into one entry.`)) return;
+  if (!a || !b || !(await askDialog({
+    title: "Merge these two entries?",
+    body: `<p>"${esc(deviceName(b))}" and "${esc(deviceName(a))}" become one entry with their history, names, notes and tags combined. You can split them again from the details panel.</p>`,
+    buttons: [["merge", "Merge", "primary"]],
+  }))) return;
   const keep = await call("merge_devices", { a: mac, b: other });
   state.drawerMac = keep;
   state.drawerSig = "";
   toast({ severity: "info", title: "Merged", detail: "The two entries are now one device." });
+}
+
+// ------------------------------------------------------------------ questions
+
+// Asks before something that's hard to take back. window.confirm() isn't
+// used because Tauri's macOS webview answers it with "no" without showing
+// it. `body` is HTML; each button is [answer, label, class]. Resolves to the
+// chosen answer, or null for Cancel, Escape or a click outside.
+function askDialog({ title, body, buttons, setup }) {
+  return new Promise((resolve) => {
+    const before = document.activeElement;
+    const el = document.createElement("div");
+    el.className = "ask";
+    el.innerHTML = `<div class="ask-box" role="alertdialog" aria-modal="true" aria-labelledby="ask-title"><h2 id="ask-title">${esc(title)}</h2>${body}
+      <div class="ask-foot"><button class="btn" data-ask="">Cancel</button>${buttons.map(([k, label, cls]) => `<button class="btn ${cls || ""}" data-ask="${esc(k)}">${esc(label)}</button>`).join("")}</div></div>`;
+    const done = (answer) => {
+      window.removeEventListener("keydown", onKey, true);
+      el.remove();
+      before?.focus?.();
+      resolve(answer || null);
+    };
+    // Runs before the page's own shortcuts, which wait until this is answered.
+    const onKey = (e) => {
+      e.stopImmediatePropagation();
+      if (e.key === "Escape") { e.preventDefault(); return done(null); }
+      if (e.key !== "Tab") return;
+      const all = [...el.querySelectorAll("button, select, input")].filter((x) => !x.disabled);
+      const at = all.indexOf(document.activeElement);
+      e.preventDefault();
+      all[(at + (e.shiftKey ? -1 : 1) + all.length) % all.length].focus();
+    };
+    window.addEventListener("keydown", onKey, true);
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const b = e.target.closest("[data-ask]");
+      if (b) done(b.dataset.ask);
+      else if (e.target === el) done(null);
+    });
+    document.body.append(el);
+    setup?.(el);
+    el.querySelector("[data-ask]").focus();
+  });
+}
+
+const devicesWord = (n) => `${n} device${n === 1 ? "" : "s"}`;
+const namesList = (list, max = 6) => list.slice(0, max).map(deviceName).join(", ") + (list.length > max ? ` and ${list.length - max} more` : "");
+
+// ------------------------------------------------------------------ type, trust all, clean up, split
+
+function kindPicker(d) {
+  if (d.is_gateway || d.is_self) return esc(deviceKind(d)[1]);
+  const options = Object.entries(KIND_LABEL).map(([k, label]) => `<option value="${k}"${d.kind === k ? " selected" : ""}>${esc(label)}</option>`).join("");
+  return `<select id="kind-select" aria-label="Device type"><option value="">Automatic (${esc(guessKind(d)[1])})</option>${options}</select>`;
+}
+
+async function saveKind(mac, select) {
+  const kind = select.value;
+  // The panel isn't redrawn while the list has focus.
+  select.blur();
+  await call("set_kind", { mac, kind });
+}
+
+async function trustAll() {
+  const all = state.devices.filter((d) => !d.trusted);
+  const online = all.filter(isOnline);
+  if (!all.length) return toast({ severity: "info", title: "Nothing to trust", detail: "Every device is already marked as trusted." });
+  const answer = await askDialog({
+    title: "Trust devices you haven't checked?",
+    body: `<p>Trusted devices no longer count as unknown and don't raise a "new device" alert. Only trust devices you recognize.</p>
+      <p>${online.length ? `<b>Online now (${online.length}):</b> ${esc(namesList(online))}` : "No untrusted devices are online now."}</p>
+      ${all.length > online.length ? `<p class="muted">NetWatch has seen ${all.length - online.length} more that ${all.length - online.length === 1 ? "is" : "are"} offline or on other networks.</p>` : ""}`,
+    buttons: [
+      ...(all.length > online.length ? [["all", `Trust all ${all.length} ever seen`]] : []),
+      ...(online.length ? [["online", `Trust ${online.length} online now`, "primary"]] : []),
+    ],
+  });
+  if (!answer) return;
+  await call("trust_all", { macs: (answer === "all" ? all : online).map((d) => d.mac) });
+}
+
+// Devices not seen for `days`, split into ones the user never touched and
+// ones they trusted, named or wrote about. Routers and this computer stay.
+function oldDevices(days, now = Date.now()) {
+  const old = state.devices.filter((d) => !d.is_self && !d.is_gateway && !d.online && now - d.last_seen > days * 86_400_000);
+  const kept = (d) => d.trusted || d.label || d.notes || d.kind || d.notify_presence || (d.tags || []).length > 0;
+  return { plain: old.filter((d) => !kept(d)), kept: old.filter(kept) };
+}
+
+async function cleanUpDevices() {
+  let chosen = [];
+  const answer = await askDialog({
+    title: "Clean up old devices",
+    body: `<label>Remove devices not seen for <select id="clean-days">${[30, 60, 90, 180].map((n) => `<option value="${n}"${n === 90 ? " selected" : ""}>${n} days</option>`).join("")}</select></label>
+      <label id="clean-kept-row"><input type="checkbox" id="clean-kept"><span></span></label>
+      <p id="clean-list"></p>
+      <p class="muted small">Routers and this computer are never removed. A removed device shows up as new if it comes back. You can undo this until you quit NetWatch.</p>`,
+    buttons: [["remove", "Remove", "danger-ghost"]],
+    setup: (el) => {
+      const update = () => {
+        const { plain, kept } = oldDevices(+el.querySelector("#clean-days").value);
+        el.querySelector("#clean-kept-row").hidden = !kept.length;
+        el.querySelector("#clean-kept-row span").textContent = `Also remove ${devicesWord(kept.length)} you trusted, named or set up`;
+        chosen = [...plain, ...(el.querySelector("#clean-kept").checked ? kept : [])];
+        el.querySelector("#clean-list").textContent = chosen.length ? `${devicesWord(chosen.length)}: ${namesList(chosen)}` : "No devices to remove.";
+        const b = el.querySelector('[data-ask="remove"]');
+        b.disabled = !chosen.length;
+        b.textContent = chosen.length ? `Remove ${devicesWord(chosen.length)}` : "Remove";
+      };
+      el.addEventListener("change", update);
+      update();
+    },
+  });
+  if (answer) await removeDevices(chosen.map((d) => d.mac));
+}
+
+async function removeDevices(macs) {
+  const n = await call("remove_devices", { macs });
+  if (!n) return;
+  state.removed.push(n);
+  render();
+  toast({ severity: "info", title: `Removed ${devicesWord(n)}`, detail: "Click here to undo, or use Undo removal on the Devices page.", onClick: undoRemove });
+}
+
+async function undoRemove() {
+  if (!state.removed.length) return;
+  state.removed.pop();
+  const n = await call("undo_remove");
+  render();
+  toast({ severity: "info", title: `Put back ${devicesWord(n)}`, detail: "With their names, notes and history." });
+}
+
+async function splitDevice(mac, alias) {
+  const d = state.devices.find((x) => x.mac === mac);
+  if (!d || !(await askDialog({
+    title: "Split into two devices?",
+    body: `<p><span class="mono">${esc(alias)}</span> leaves "${esc(deviceName(d))}" and becomes its own entry, with the details it had before the merge if NetWatch still has them. NetWatch won't merge the two again.</p>`,
+    buttons: [["split", "Not the same device", "primary"]],
+  }))) return;
+  const [apart] = await call("split_device", { mac, alias });
+  state.drawerMac = apart;
+  state.drawerSig = "";
+  render();
+  toast({ severity: "info", title: "Split into two devices", detail: "This is the entry that was split off. Check its name and whether you trust it." });
 }

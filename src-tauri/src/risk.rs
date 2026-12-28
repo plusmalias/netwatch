@@ -23,6 +23,10 @@ pub struct DeviceRisk {
     pub reasons: Vec<String>,
 }
 
+/// About the device being reachable, not about it being a threat. These repeat,
+/// so counting them would make any flaky host look dangerous.
+const AVAILABILITY_KINDS: &[&str] = &["host_down", "host_up", "presence", "outage"];
+
 /// Whether `alert` applies to `dev`, including compound keys such as
 /// `mac:port` (`port_audit`), `ip:port` (`suspicious_port`) and `proc->ip`
 /// (`c2_connection`).
@@ -120,7 +124,12 @@ pub fn assess_device(
 
     for a in open_alerts
         .iter()
-        .filter(|a| !a.acknowledged && a.severity > Severity::Info && alert_matches_device(a, dev))
+        .filter(|a| {
+            !a.acknowledged
+                && a.severity > Severity::Info
+                && !AVAILABILITY_KINDS.contains(&a.kind.as_str())
+                && alert_matches_device(a, dev)
+        })
     {
         let pts = match a.severity {
             Severity::High => 30,

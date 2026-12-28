@@ -1,9 +1,11 @@
 //! Network usage per app on this computer. On macOS, `nettop` reports each
-//! process's byte counters without needing any privileges.
+//! process's byte counters without needing any privileges; on Linux they come
+//! from `ss` (see `sys_linux.rs`). Windows only shares them with administrators.
 
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct AppUsage {
@@ -30,7 +32,13 @@ pub fn sample() -> Option<Vec<Row>> {
     out.status.success().then(|| parse_nettop(&String::from_utf8_lossy(&out.stdout)))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn sample() -> Option<Vec<Row>> {
+    static TOTALS: std::sync::LazyLock<std::sync::Mutex<crate::sys_linux::SocketTotals>> = std::sync::LazyLock::new(Default::default);
+    crate::sys_linux::app_rows(&mut TOTALS.lock().unwrap())
+}
+
+#[cfg(windows)]
 pub fn sample() -> Option<Vec<Row>> {
     None
 }
@@ -60,6 +68,12 @@ pub fn app_name(exe: &Path) -> Option<String> {
         .filter_map(|c| c.as_os_str().to_str())
         .find_map(|c| c.strip_suffix(".app"))
         .map(String::from)
+}
+
+/// How long to wait after this many failed reads in a row: 5 seconds, then
+/// twice as long each time, up to 5 minutes.
+pub fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((5 << failures.saturating_sub(1).min(6)).min(300))
 }
 
 #[derive(Default)]
@@ -108,6 +122,16 @@ impl AppTracker {
         self.procs = seen;
     }
 
+    /// What to show after a failed read: the totals so far with nothing in
+    /// use now, or `None` if no read has ever worked.
+    pub fn failed(&mut self) -> Option<Vec<AppUsage>> {
+        for t in self.totals.values_mut() {
+            t.rate_in = 0;
+            t.rate_out = 0;
+        }
+        (self.last_ts > 0).then(|| self.list())
+    }
+
     /// Apps that have used the network, busiest first.
     pub fn list(&self) -> Vec<AppUsage> {
         let mut v: Vec<AppUsage> = self
@@ -149,6 +173,25 @@ mod tests {
         let p = Path::new("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper");
         assert_eq!(app_name(p).as_deref(), Some("Google Chrome"));
         assert_eq!(app_name(Path::new("/usr/sbin/mDNSResponder")), None);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_totals() {
+        let mut t = AppTracker::default();
+        let name = |_: u32, s: &str| s.to_string();
+        assert_eq!(t.failed(), None, "never worked, so the page explains why");
+        t.update(vec![("Safari".into(), 10, 1_000, 0)], 1_000, name);
+        t.update(vec![("Safari".into(), 10, 3_000, 0)], 2_000, name);
+        let l = t.failed().unwrap();
+        assert_eq!((l[0].bytes_in, l[0].rate_in), (2_000, 0));
+        // The next good read picks up what was used in between.
+        t.update(vec![("Safari".into(), 10, 11_000, 0)], 10_000, name);
+        assert_eq!((t.list()[0].bytes_in, t.list()[0].rate_in), (10_000, 1_000));
+    }
+
+    #[test]
+    fn failed_reads_are_retried_with_longer_waits() {
+        assert_eq!([1, 2, 3, 7, 100].map(|n| retry_delay(n).as_secs()), [5, 10, 20, 300, 300]);
     }
 
     #[test]

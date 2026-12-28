@@ -11,16 +11,21 @@ use crate::audit::{self as rules, AuditState, CertEntry, DeviceScan, InterceptCh
 use crate::certs::{self, Handshake};
 use crate::conns;
 use crate::discovery;
+use crate::ping;
 use crate::util::now_ms;
 use chrono::Local;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::UNIX_EPOCH;
 
 const TICK: Duration = Duration::from_secs(60);
 const LAUNCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -44,6 +49,7 @@ struct Target {
     ip: Ipv4Addr,
 }
 
+#[cfg(not(windows))]
 fn mtime_ms(p: &Path) -> Option<u64> {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
@@ -143,7 +149,7 @@ impl Core {
             store
                 .devices
                 .values()
-                .filter(|d| d.online)
+                .filter(|d| d.online && store.holds_ip(d))
                 .map(|d| (d.mac.clone(), describe(d), d.ip.clone()))
                 .collect()
         };
@@ -156,12 +162,23 @@ impl Core {
             .collect()
     }
 
+    /// Checks one device's ports. When nothing came back, a ping tells a
+    /// device that hides its closed ports from one that is asleep; the ping may
+    /// also have woken it, so its ports are tried once more.
+    fn audit_device(ip: Ipv4Addr) -> discovery::PortProbeResult {
+        let probe = discovery::check_ports_with_banners(ip);
+        if probe.answered || !ping::ping_many(&[ip], Duration::from_millis(1500)).is_ok_and(|r| r.contains_key(&ip)) {
+            return probe;
+        }
+        discovery::PortProbeResult { answered: true, ..discovery::check_ports_with_banners(ip) }
+    }
+
     /// Runs the audit; the caller has already called `begin_ports`.
     fn run_port_audit_blocking(self: &Arc<Self>) {
         self.emit_audit();
         let targets = self.port_audit_targets();
         // At most two devices at a time; each check already opens its ports in parallel.
-        let results = rules::run_pool(&targets, PORT_AUDIT_WORKERS, |t| discovery::check_ports_with_banners(t.ip));
+        let results = rules::run_pool(&targets, PORT_AUDIT_WORKERS, |t| Self::audit_device(t.ip));
         // If the network went away mid-audit every device looks closed, and
         // recording that would turn the next audit into a false alarm.
         if crate::net::default_net().is_err() {
@@ -178,6 +195,7 @@ impl Core {
                 name: t.name.clone(),
                 ip: t.ip.to_string(),
                 open: probe.open.clone(),
+                answered: probe.answered,
             })
             .collect();
         let outcome = {
@@ -190,7 +208,7 @@ impl Core {
         // Keep the device drawers in step with what the audit found.
         {
             let mut store = self.store.lock().unwrap();
-            for (s, probe) in scans.iter().zip(results) {
+            for (s, probe) in scans.iter().zip(results).filter(|(s, _)| s.answered) {
                 if let Some(d) = store.devices.get_mut(&s.mac) {
                     d.open_ports = Some(s.open.clone());
                     d.port_banners = probe.banners;
@@ -250,9 +268,6 @@ impl Core {
     // ------------------------------------------------------------ startup items
 
     fn launch_loop(self: &Arc<Self>) {
-        if !cfg!(target_os = "macos") {
-            return;
-        }
         thread::sleep(Duration::from_secs(15));
         // plutil only runs again for plists that changed.
         let mut cache: HashMap<PathBuf, (u64, Option<rules::LaunchParsed>)> = HashMap::new();
@@ -265,7 +280,14 @@ impl Core {
     }
 
     fn check_launch_items(&self, cache: &mut HashMap<PathBuf, (u64, Option<rules::LaunchParsed>)>) {
+        #[cfg(windows)]
+        let scanned = {
+            let _ = cache;
+            crate::sys_windows::startup_items()
+        };
+        #[cfg(not(windows))]
         let dirs = rules::launch_dirs();
+        #[cfg(not(windows))]
         let scanned = rules::scan_launch_items(&dirs, &mut |p: &Path| {
             let stamp = mtime_ms(p);
             if let (Some(t), Some((cached_t, parsed))) = (stamp, cache.get(p)) {
@@ -280,9 +302,9 @@ impl Core {
             parsed
         });
         // Only this loop changes the launch state, so work on a copy and the
-        // lock isn't held while `codesign` runs for new items.
+        // lock isn't held while `codesign` runs for new or changed items.
         let mut audit: LaunchAudit = self.audit.lock().unwrap().launch.clone();
-        let findings = rules::update_launch(&mut audit, &scanned, now_ms(), &mut |p| rules::codesign_ok(p));
+        let findings = rules::update_launch(&mut audit, &scanned, now_ms(), &mut |p| rules::codesign_ok(p), &mut |p| rules::file_stamp(p));
         {
             let mut st = self.audit.lock().unwrap();
             st.launch = audit;
@@ -315,6 +337,11 @@ impl Core {
             }
             thread::sleep(TICK);
         }
+    }
+
+    /// Whether this router's network was first used a day ago or more.
+    pub(super) fn used_network_before(&self, router: &str, now: u64) -> bool {
+        self.audit.lock().unwrap().network.networks.get(router).is_some_and(|n| now.saturating_sub(n.first_seen) >= 24 * 3_600_000)
     }
 
     /// Returns whether anything worth redrawing changed.
@@ -540,7 +567,7 @@ mod tests {
     #[test]
     fn snapshot_json_has_the_shape_the_page_reads() {
         let mut st = AuditState::default();
-        let scan = |mac: &str, open: &[u16]| DeviceScan { mac: mac.into(), name: format!("Device {mac}"), ip: "192.168.0.7".into(), open: open.to_vec() };
+        let scan = |mac: &str, open: &[u16]| DeviceScan { mac: mac.into(), name: format!("Device {mac}"), ip: "192.168.0.7".into(), open: open.to_vec(), answered: true };
         rules::apply_port_scan(&mut st.ports, vec![scan("aa", &[22, 80]), scan("bb", &[])], 1_000);
         rules::apply_port_scan(&mut st.ports, vec![scan("aa", &[22, 23]), scan("bb", &[])], 2_000);
 
@@ -555,8 +582,8 @@ mod tests {
             scope: "your login items",
             parsed: LaunchParsed { label: label.into(), program: Some(program.into()), args: vec![], run_at_load: true },
         };
-        rules::update_launch(&mut st.launch, &[item("com.a", "/Applications/A.app/a")], 10, &mut |_| Some(true));
-        rules::update_launch(&mut st.launch, &[item("com.a", "/Applications/A.app/a"), item("com.b", "/tmp/b")], 20, &mut |_| Some(false));
+        rules::update_launch(&mut st.launch, &[item("com.a", "/Applications/A.app/a")], 10, &mut |_| Some(true), &mut |_| None);
+        rules::update_launch(&mut st.launch, &[item("com.a", "/Applications/A.app/a"), item("com.b", "/tmp/b")], 20, &mut |_| Some(false), &mut |_| None);
 
         rules::update_network(&mut st.network, "aa:bb:cc:dd:ee:ff", Some("192.168.0.1".into()), &["192.168.0.1".to_string()], Some("192.168.0.1"), 5);
 

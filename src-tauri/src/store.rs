@@ -54,12 +54,49 @@ pub struct Device {
     pub aliases: BTreeSet<String>,
     /// MAC of the router of the network it was last seen on.
     pub network: Option<String>,
+    /// Routers of every network where it is no news: seen there, or saved
+    /// before NetWatch kept devices per network.
+    pub known_on: BTreeSet<String>,
+    /// The type the user picked, which overrides the guess (see `KINDS`).
+    pub kind: Option<String>,
+    /// What each merged record held, so a wrong merge can be undone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<Merged>,
+    /// Addresses the user said belong to another device; never merged again.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub not_same: BTreeSet<String>,
 }
+
+/// Device types the user can pick. `KIND_LABEL` in ui/app.js names them.
+pub const KINDS: &[&str] = &["computer", "phone", "media", "speaker", "camera", "home", "printer", "storage", "device"];
+
+/// A record that was folded into another, and what the other gained from it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Merged {
+    pub device: Device,
+    /// Details the surviving record took from this one: field names, and
+    /// `service:x`, `source:x`, `tag:x`.
+    pub gave: BTreeSet<String>,
+    /// Periods both were online, which stay with both after a split.
+    pub shared: Vec<[u64; 2]>,
+    /// The surviving record's own values before the merge.
+    pub into_first_seen: u64,
+    pub into_ip: String,
+}
+
+/// Merged records kept per device. A phone that rotates its address daily
+/// would otherwise collect them for ever.
+const MAX_MERGED: usize = 8;
 
 /// A device counts as online if it was seen within this window. Presence
 /// checks run every minute, and a sleeping device's ARP answers can be a few
 /// minutes apart, so this tolerates gaps without flapping.
 pub const ONLINE_WINDOW_MS: u64 = 5 * 60_000;
+/// How recently a device must have been seen for details that arrive by IP
+/// address (mDNS, SSDP) to be filed under it. Presence checks run every
+/// minute, so a device that missed one may have handed its address on.
+pub const HOLDER_FRESH_MS: u64 = 2 * 60_000;
 const SESSION_KEEP_MS: u64 = 30 * 24 * 3_600_000;
 const MAX_SESSIONS: usize = 1000;
 
@@ -81,6 +118,8 @@ fn extend_sessions(sessions: &mut Vec<[u64; 2]>, now: u64) {
 pub struct DeviceStore {
     path: PathBuf,
     pub devices: BTreeMap<String, Device>,
+    /// Batches of removed devices, newest last, for "Undo". Not saved.
+    removed: Vec<Vec<Device>>,
 }
 
 pub struct Observed {
@@ -96,11 +135,12 @@ impl DeviceStore {
             .and_then(|b| serde_json::from_slice::<Vec<Device>>(&b).ok())
             .map(|v| v.into_iter().map(|d| (d.mac.clone(), d)).collect())
             .unwrap_or_default();
-        DeviceStore { path, devices }
+        DeviceStore { path, devices, removed: Vec::new() }
     }
 
     pub fn save(&self) {
-        if let Ok(json) = serde_json::to_vec_pretty(&self.list()) {
+        let all: Vec<&Device> = self.devices.values().collect();
+        if let Ok(json) = serde_json::to_vec_pretty(&all) {
             let tmp = self.path.with_extension("tmp");
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(tmp, &self.path);
@@ -108,8 +148,9 @@ impl DeviceStore {
         }
     }
 
+    /// Every device, without the merge records, which only the saved file needs.
     pub fn list(&self) -> Vec<Device> {
-        self.devices.values().cloned().collect()
+        self.devices.values().map(|d| Device { merged: Vec::new(), ..d.clone() }).collect()
     }
 
     pub fn observe(&mut self, mac: &str, ip: Ipv4Addr, source: &str, now: u64) -> Observed {
@@ -156,6 +197,109 @@ impl DeviceStore {
             .max_by_key(|d| d.last_seen)
     }
 
+    /// Whether `mac` has been seen on the network of router `gateway`.
+    pub fn knows_on(&self, mac: &str, gateway: &str) -> bool {
+        self.resolve(mac).is_some_and(|k| self.devices[&k].known_on.contains(gateway))
+    }
+
+    /// The device holding `ip`, if it was seen recently enough to be sure the
+    /// address hasn't passed to another device since.
+    pub fn sure_holder_mut(&mut self, ip: Ipv4Addr, now: u64) -> Option<&mut Device> {
+        self.by_ip_mut(ip).filter(|d| now.saturating_sub(d.last_seen) < HOLDER_FRESH_MS)
+    }
+
+    /// Whether `d` still holds its address: nobody was seen there after it.
+    pub fn holds_ip(&self, d: &Device) -> bool {
+        !self.devices.values().any(|o| o.mac != d.mac && o.ip == d.ip && o.last_seen > d.last_seen)
+    }
+
+    /// The address to reach a device at, or why there isn't one.
+    pub fn address_of(&self, mac: &str) -> Result<Ipv4Addr, String> {
+        let d = self.resolve(mac).map(|k| &self.devices[&k]).ok_or("unknown device")?;
+        let ip = d.ip.parse().map_err(|_| "device has no IPv4 address")?;
+        if !self.holds_ip(d) {
+            return Err(format!("another device is using {ip} now; this one was last seen there before it"));
+        }
+        Ok(ip)
+    }
+
+    /// Stores a name found by reverse DNS for the device `mac` at `ip`. A
+    /// router can keep answering with the name of the device that had the
+    /// address before, so that name is refused. `.local` names come from the
+    /// device itself.
+    pub fn set_dns_name(&mut self, mac: &str, ip: Ipv4Addr, name: String) {
+        let ip = ip.to_string();
+        let short = |n: &str| n.split('.').next().unwrap_or("").to_lowercase();
+        let leftover = !name.to_lowercase().ends_with(".local")
+            && self
+                .devices
+                .values()
+                .any(|d| d.mac != mac && d.ip == ip && d.hostname.as_deref().is_some_and(|h| short(h) == short(&name)));
+        if leftover {
+            return;
+        }
+        if let Some(d) = self.devices.get_mut(mac).filter(|d| d.ip == ip) {
+            d.hostname.get_or_insert(name);
+        }
+    }
+
+    /// Marks exactly the listed devices as trusted.
+    pub fn trust(&mut self, macs: &[String]) {
+        for mac in macs {
+            if let Some(d) = self.resolve(mac).and_then(|k| self.devices.get_mut(&k)) {
+                d.trusted = true;
+            }
+        }
+    }
+
+    /// Removes the listed devices as one batch that `undo_remove` can put
+    /// back. This computer and routers stay. Returns how many went.
+    pub fn remove(&mut self, macs: &[String]) -> usize {
+        let mut batch = Vec::new();
+        for mac in macs {
+            let Some(key) = self.resolve(mac) else { continue };
+            let d = &self.devices[&key];
+            if !d.is_self && !d.is_gateway {
+                batch.extend(self.devices.remove(&key));
+            }
+        }
+        let n = batch.len();
+        if n > 0 {
+            self.removed.push(batch);
+        }
+        n
+    }
+
+    /// Puts back the last batch removed since NetWatch started. A device that
+    /// showed up again meanwhile keeps its old record, brought up to date.
+    pub fn undo_remove(&mut self) -> usize {
+        let batch = self.removed.pop().unwrap_or_default();
+        let n = batch.len();
+        for mut old in batch {
+            let mac = old.mac.clone();
+            if let Some(cur) = self.devices.remove(&mac) {
+                old.ip = cur.ip;
+                old.last_seen = cur.last_seen;
+                old.last_reply = cur.last_reply;
+                old.online = cur.online;
+                old.network = cur.network.or(old.network);
+                old.trusted |= cur.trusted;
+                old.known_on.extend(cur.known_on);
+                old.label = cur.label.or(old.label);
+                old.sessions = merge_sessions(old.sessions, cur.sessions);
+            }
+            let aliases = old.aliases.clone();
+            for d in self.devices.values_mut() {
+                d.aliases.retain(|a| *a != mac && !aliases.contains(a));
+            }
+            self.devices.insert(mac.clone(), old);
+            for a in aliases {
+                self.fold_into(&mac, &a);
+            }
+        }
+        n
+    }
+
     /// The key of the device that is or was using `mac`.
     pub fn resolve(&self, mac: &str) -> Option<String> {
         if self.devices.contains_key(mac) {
@@ -190,28 +334,60 @@ impl DeviceStore {
         }
         let Some(from) = self.devices.remove(other) else { return false };
         let into = self.devices.get_mut(keep).expect("checked");
+        let mut note = Merged {
+            shared: common_sessions(&into.sessions, &from.sessions),
+            into_first_seen: into.first_seen,
+            into_ip: into.ip.clone(),
+            device: Device { merged: Vec::new(), ..from.clone() },
+            ..Default::default()
+        };
         let from_newer = from.last_seen > into.last_seen;
         into.first_seen = into.first_seen.min(from.first_seen);
         into.last_seen = into.last_seen.max(from.last_seen);
         macro_rules! fill {
-            ($($f:ident),*) => { $( if into.$f.is_none() { into.$f = from.$f.clone(); } )* };
+            ($($f:ident),*) => { $( if into.$f.is_none() && from.$f.is_some() {
+                into.$f = from.$f.clone();
+                note.gave.insert(stringify!($f).into());
+            } )* };
         }
-        fill!(hostname, vendor, label, model, friendly_name, rtt_ms, ttl, dhcp_vendor, dhcp_params, notes, network);
+        fill!(hostname, vendor, label, model, friendly_name, rtt_ms, ttl, dhcp_vendor, dhcp_params, notes, network, kind);
         if from.ports_checked_at > into.ports_checked_at {
             into.open_ports = from.open_ports.clone();
             into.port_banners = from.port_banners.clone();
             into.ports_checked_at = from.ports_checked_at;
+            note.gave.insert("ports".into());
         }
         if from_newer && from.last_reply > into.last_reply {
             into.rtt_ms = from.rtt_ms.or(into.rtt_ms);
         }
         into.last_reply = into.last_reply.max(from.last_reply);
+        note.gave.extend(from.services.difference(&into.services).map(|s| format!("service:{s}")));
+        note.gave.extend(from.sources.difference(&into.sources).map(|s| format!("source:{s}")));
+        note.gave.extend(from.tags.difference(&into.tags).map(|t| format!("tag:{t}")));
+        for (name, gained) in [
+            ("trusted", from.trusted && !into.trusted),
+            ("notify_presence", from.notify_presence && !into.notify_presence),
+            ("is_self", from.is_self && !into.is_self),
+        ] {
+            if gained {
+                note.gave.insert(name.into());
+            }
+        }
         into.services.extend(from.services);
         into.sources.extend(from.sources);
         into.tags.extend(from.tags);
+        into.known_on.extend(from.known_on);
         into.aliases.extend(from.aliases);
         into.aliases.insert(from.mac);
         into.aliases.remove(keep);
+        into.not_same.extend(from.not_same);
+        into.not_same.retain(|m| m != keep && !into.aliases.contains(m));
+        into.merged.extend(from.merged);
+        into.merged.push(note);
+        if into.merged.len() > MAX_MERGED {
+            let excess = into.merged.len() - MAX_MERGED;
+            into.merged.drain(..excess);
+        }
         into.trusted |= from.trusted;
         into.notify_presence |= from.notify_presence;
         into.is_self |= from.is_self;
@@ -236,6 +412,83 @@ impl DeviceStore {
         let (keep, other) = if db.last_seen > da.last_seen { (b, a) } else { (a, b) };
         self.fold_into(&keep, &other);
         Ok(keep)
+    }
+
+    /// The user's "Not the same device": takes the address `alias` back out of
+    /// device `mac`, restoring both records as far as the merge notes allow,
+    /// and keeps the two from being merged again. Returns the MACs of the two
+    /// resulting devices, `alias`'s first.
+    pub fn split(&mut self, mac: &str, alias: &str) -> Result<(String, String), String> {
+        let key = self.resolve(mac).ok_or("unknown device")?;
+        let mut d = self.devices[&key].clone();
+        if !d.aliases.contains(alias) {
+            return Err("that address isn't part of this device".into());
+        }
+        // A device that went back to an address of a merged record is now
+        // filed under it, so the note may be about the current address.
+        let at = d
+            .merged
+            .iter()
+            .rposition(|m| m.device.mac == alias)
+            .or_else(|| d.merged.iter().rposition(|m| m.device.mac == key && !m.device.aliases.contains(alias)));
+        let Some(at) = at else {
+            // Merged before notes were kept: all that's known is the address.
+            d.aliases.remove(alias);
+            d.not_same.insert(alias.to_string());
+            let out = Device {
+                mac: alias.to_string(),
+                first_seen: d.first_seen,
+                last_seen: d.first_seen,
+                network: d.network.clone(),
+                not_same: all_macs(&d),
+                ..Default::default()
+            };
+            self.devices.insert(key.clone(), d);
+            self.devices.insert(alias.to_string(), out);
+            return Ok((alias.to_string(), key));
+        };
+        let note = d.merged.remove(at);
+        let mut out = note.device.clone();
+        let group = all_macs(&out);
+        out.is_self &= note.gave.contains("is_self");
+        // Records merged after this one may hold what they got from it.
+        let mut carried = note.clone();
+        carried.device.sessions = minus_sessions(&note.device.sessions, &note.shared);
+        for m in d.merged.iter_mut().filter(|m| m.device.aliases.contains(&note.device.mac)) {
+            take_back(&mut m.device, &carried);
+            m.device.aliases.retain(|a| !group.contains(a));
+            carried.gave = carried.gave.intersection(&m.gave).cloned().collect();
+            carried.device.sessions = minus_sessions(&carried.device.sessions, &m.shared);
+            carried.into_first_seen = m.into_first_seen.min(m.device.first_seen);
+        }
+        take_back(&mut d, &carried);
+        // The notes on records that were merged into this one go with it.
+        let (theirs, ours) = std::mem::take(&mut d.merged).into_iter().partition(|m| group.contains(&m.device.mac));
+        out.merged = theirs;
+        d.merged = ours;
+        d.aliases.retain(|a| !group.contains(a));
+        if group.contains(&key) {
+            // The address in use goes with `out`; `d` returns to its own.
+            out.aliases = group.iter().filter(|m| **m != key).cloned().collect();
+            out.mac = key.clone();
+            out.ip = std::mem::replace(&mut d.ip, note.into_ip);
+            out.last_seen = d.last_seen;
+            out.last_reply = d.last_reply;
+            out.online = d.online;
+            // Its own address is the one no merged record brought in.
+            let own = |a: &&String| !d.merged.iter().any(|m| all_macs(&m.device).contains(*a));
+            d.mac = d.aliases.iter().find(own).or(d.aliases.first()).cloned().unwrap_or_else(|| alias.to_string());
+            d.aliases.remove(&d.mac);
+        } else {
+            out.online &= d.last_seen.saturating_sub(out.last_seen) < ONLINE_WINDOW_MS;
+        }
+        d.not_same.extend(group);
+        out.not_same.extend(all_macs(&d));
+        let made = if all_macs(&out).contains(alias) { (out.mac.clone(), d.mac.clone()) } else { (d.mac.clone(), out.mac.clone()) };
+        self.devices.remove(&key);
+        self.devices.insert(d.mac.clone(), d);
+        self.devices.insert(out.mac.clone(), out);
+        Ok(made)
     }
 
     /// Marks `mac` as this computer and folds in the records of addresses
@@ -273,15 +526,29 @@ impl DeviceStore {
         for mut group in groups.into_values().filter(|g| g.len() > 1) {
             group.sort_by_key(|d| d.first_seen);
             let mut chain: Vec<Device> = vec![group[0].clone()];
+            // Once the user has told two devices with this name apart, a new
+            // address joins one only if it can't be the other.
+            let told_apart = group.iter().any(|a| group.iter().any(|b| marked_apart(a, b)));
             for d in &group[1..] {
-                let last = chain.last().expect("non-empty");
+                let mut fits = chain.iter().enumerate().filter(|(_, c)| same_device(c, d)).map(|(i, _)| i);
+                let at = match (told_apart, fits.next(), fits.next()) {
+                    (true, Some(only), None) => only,
+                    (true, ..) => {
+                        chain.push((*d).clone());
+                        continue;
+                    }
+                    (false, ..) => chain.len() - 1,
+                };
+                let last = &chain[at];
                 if same_device(last, d) {
                     pairs.push((last.mac.clone(), d.mac.clone()));
                     // Track the combined history for the next comparison.
                     let mut combined = (*d).clone();
                     combined.sessions = merge_sessions(last.sessions.clone(), d.sessions.clone());
                     combined.dhcp_params = d.dhcp_params.clone().or(last.dhcp_params.clone());
-                    *chain.last_mut().expect("non-empty") = combined;
+                    combined.aliases.extend(all_macs(last));
+                    combined.not_same.extend(last.not_same.clone());
+                    chain[at] = combined;
                 } else {
                     chain.push((*d).clone());
                 }
@@ -380,8 +647,78 @@ fn identity_name(host: &str) -> Option<String> {
     (squashed.len() >= 3 && !GENERIC_NAMES.contains(&squashed.as_str())).then_some(h)
 }
 
+/// Every address a device is or was filed under.
+fn all_macs(d: &Device) -> BTreeSet<String> {
+    d.aliases.iter().cloned().chain([d.mac.clone()]).collect()
+}
+
+/// Whether the user said `a` and `b` are different devices.
+fn marked_apart(a: &Device, b: &Device) -> bool {
+    !all_macs(a).is_disjoint(&b.not_same) || !all_macs(b).is_disjoint(&a.not_same)
+}
+
+/// Removes from `d` what it gained from a merged record. Anything the user
+/// changed since is kept.
+fn take_back(d: &mut Device, m: &Merged) {
+    let had = |k: &str| m.gave.contains(k);
+    macro_rules! clear {
+        ($($f:ident),*) => { $( if had(stringify!($f)) && d.$f == m.device.$f { d.$f = None; } )* };
+    }
+    clear!(hostname, vendor, label, model, friendly_name, dhcp_vendor, dhcp_params, notes, kind);
+    if had("ports") && d.ports_checked_at == m.device.ports_checked_at {
+        d.open_ports = None;
+        d.port_banners.clear();
+        d.ports_checked_at = None;
+    }
+    d.trusted &= !had("trusted");
+    d.notify_presence &= !had("notify_presence");
+    d.is_self &= !had("is_self");
+    d.services.retain(|s| !had(&format!("service:{s}")));
+    d.sources.retain(|s| !had(&format!("source:{s}")));
+    d.tags.retain(|t| !had(&format!("tag:{t}")));
+    d.sessions = minus_sessions(&d.sessions, &m.device.sessions);
+    if d.first_seen == m.device.first_seen {
+        d.first_seen = m.into_first_seen;
+    }
+}
+
+/// Periods in both `a` and `b`.
+fn common_sessions(a: &[[u64; 2]], b: &[[u64; 2]]) -> Vec<[u64; 2]> {
+    a.iter()
+        .flat_map(|x| b.iter().map(|y| [x[0].max(y[0]), x[1].min(y[1])]))
+        .filter(|s| s[0] <= s[1])
+        .collect()
+}
+
+/// `a` without the periods in `b`.
+fn minus_sessions(a: &[[u64; 2]], b: &[[u64; 2]]) -> Vec<[u64; 2]> {
+    let mut out = a.to_vec();
+    for cut in b {
+        out = out
+            .into_iter()
+            .flat_map(|s| {
+                if cut[1] < s[0] || cut[0] > s[1] {
+                    return vec![s];
+                }
+                let mut left = Vec::new();
+                if s[0] < cut[0] {
+                    left.push([s[0], cut[0]]);
+                }
+                if cut[1] < s[1] {
+                    left.push([cut[1], s[1]]);
+                }
+                left
+            })
+            .collect();
+    }
+    out
+}
+
 /// Whether `a` (older) and `b` look like one device under two addresses.
 fn same_device(a: &Device, b: &Device) -> bool {
+    if marked_apart(a, b) {
+        return false;
+    }
     let agree = |x: &Option<String>, y: &Option<String>| x.is_none() || y.is_none() || x == y;
     if !agree(&a.dhcp_params, &b.dhcp_params) || !agree(&a.dhcp_vendor, &b.dhcp_vendor) {
         return false;
@@ -523,6 +860,149 @@ mod tests {
         s.observe("bb:00:00:00:00:01", Ipv4Addr::new(10, 0, 0, 1), "gateway", 0);
         s.devices.get_mut("bb:00:00:00:00:01").unwrap().is_gateway = true;
         assert!(s.merge("aa:00:00:00:00:02", "bb:00:00:00:00:01").is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    const A: &str = "02:00:00:00:00:0a";
+    const B: &str = "02:00:00:00:00:0b";
+    const C: &str = "02:00:00:00:00:0c";
+
+    #[test]
+    fn a_reused_address_does_not_pass_on_names_or_ports() {
+        let (dir, mut s) = temp_store("reuse");
+        let ip = Ipv4Addr::new(192, 168, 0, 50);
+        s.observe(A, ip, "arp", 0);
+        let a = s.devices.get_mut(A).unwrap();
+        a.hostname = Some("Old-TV".into());
+        a.label = Some("Lounge TV".into());
+        a.trusted = true;
+        assert!(s.sure_holder_mut(ip, MIN).is_some());
+        // The TV left; whoever announces itself from there now may not be it.
+        assert!(s.sure_holder_mut(ip, 60 * MIN).is_none());
+        s.observe(B, ip, "arp", 60 * MIN);
+        assert_eq!(s.sure_holder_mut(ip, 60 * MIN).unwrap().mac, B);
+        // Checking the TV's ports would reach the newcomer.
+        assert!(s.address_of(A).is_err());
+        assert_eq!(s.address_of(B), Ok(ip));
+        // The router's DNS still answers with the TV's name.
+        s.set_dns_name(B, ip, "old-tv.lan".into());
+        assert_eq!(s.devices[B].hostname, None);
+        s.set_dns_name(B, ip, "new-phone.lan".into());
+        assert_eq!(s.devices[B].hostname.as_deref(), Some("new-phone.lan"));
+        // The TV keeps what's its own, and works again at its next address.
+        let a = &s.devices[A];
+        assert!(a.trusted && a.label.is_some() && a.hostname.is_some());
+        s.observe(A, Ipv4Addr::new(192, 168, 0, 51), "arp", 61 * MIN);
+        assert!(s.address_of(A).is_ok());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn splitting_a_wrong_merge_restores_both_and_keeps_them_apart() {
+        let (dir, mut s) = temp_store("split");
+        let (ip1, ip2) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        s.observe(A, ip1, "arp", 0);
+        s.observe(B, ip2, "mdns", 100 * MIN);
+        for (m, host) in [(A, "Mak"), (B, "Mak")] {
+            s.devices.get_mut(m).unwrap().hostname = Some(host.into());
+        }
+        let a = s.devices.get_mut(A).unwrap();
+        a.label = Some("Sam's phone".into());
+        a.trusted = true;
+        a.services.insert("ssh".into());
+        assert_eq!(s.merge_rotated(), vec![(A.to_string(), B.to_string())]);
+        assert!(s.devices[B].trusted && s.devices[B].label.is_some());
+        // The notes survive a restart.
+        s.save();
+        let mut s = DeviceStore::load(dir.join("devices.json"));
+        assert!(s.list().iter().all(|d| d.merged.is_empty()));
+        assert_eq!(s.split(B, A).unwrap(), (A.to_string(), B.to_string()));
+        let (a, b) = (&s.devices[A], &s.devices[B]);
+        assert_eq!((a.label.as_deref(), a.trusted, a.first_seen), (Some("Sam's phone"), true, 0));
+        assert_eq!((b.label.as_deref(), b.trusted, b.first_seen), (None, false, 100 * MIN));
+        assert!(b.services.is_empty() && !b.sources.contains("arp") && b.aliases.is_empty());
+        assert_eq!((&a.sessions, &b.sessions), (&vec![[0, 0]], &vec![[100 * MIN, 100 * MIN]]));
+        assert!(s.merge_rotated().is_empty());
+        assert!(!s.observe(A, ip1, "arp", 101 * MIN).is_new);
+        assert_eq!(s.devices.len(), 2);
+        // A third address with that name could be either, so it's left alone.
+        s.observe(C, ip1, "arp", 200 * MIN);
+        s.devices.get_mut(C).unwrap().hostname = Some("Mak".into());
+        assert!(s.merge_rotated().is_empty());
+        // The user can still change their mind.
+        s.merge(A, B).unwrap();
+        assert!(s.devices.values().all(|d| !d.not_same.contains(A) || d.mac == C));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn splitting_works_after_the_entry_changed_address() {
+        // Two real devices merged by hand keep taking turns as the entry's address.
+        let (dir, mut s) = temp_store("flip");
+        let (ip1, ip2) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        s.observe(A, ip1, "arp", 0);
+        s.devices.get_mut(A).unwrap().label = Some("TV".into());
+        s.observe(B, ip2, "arp", MIN);
+        s.merge(A, B).unwrap();
+        s.observe(A, ip1, "arp", 2 * MIN);
+        assert_eq!(s.devices.keys().collect::<Vec<_>>(), [A]);
+        assert_eq!(s.split(A, B).unwrap(), (B.to_string(), A.to_string()));
+        assert_eq!((s.devices[A].label.as_deref(), s.devices[A].ip.as_str()), (Some("TV"), "10.0.0.1"));
+        assert_eq!((s.devices[B].label.as_deref(), s.devices[B].ip.as_str()), (None, "10.0.0.2"));
+        assert!(!s.observe(B, ip2, "arp", 3 * MIN).is_new);
+        assert_eq!(s.devices.len(), 2);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn splitting_an_early_address_out_of_a_chain() {
+        let (dir, mut s) = temp_store("chain");
+        let ip = Ipv4Addr::new(10, 0, 0, 1);
+        for (i, m) in [A, B, C].into_iter().enumerate() {
+            s.observe(m, ip, "arp", i as u64 * 100 * MIN);
+            s.devices.get_mut(m).unwrap().hostname = Some("Mak".into());
+        }
+        s.devices.get_mut(A).unwrap().trusted = true;
+        assert_eq!(s.merge_rotated().len(), 2);
+        assert!(s.devices[C].trusted);
+        s.split(C, A).unwrap();
+        let c = &s.devices[C];
+        assert_eq!((c.trusted, c.first_seen), (false, 100 * MIN));
+        assert_eq!(c.aliases, BTreeSet::from([B.to_string()]));
+        assert_eq!(c.sessions, vec![[100 * MIN, 100 * MIN], [200 * MIN, 200 * MIN]]);
+        assert!(s.devices[A].trusted);
+        s.split(C, B).unwrap();
+        assert_eq!((s.devices[B].trusted, s.devices[B].aliases.len()), (false, 0));
+        assert_eq!(s.devices[C].sessions, vec![[200 * MIN, 200 * MIN]]);
+        assert!(s.split(C, B).is_err());
+        // Entries merged by older versions have no notes; the address still leaves.
+        s.devices.get_mut(C).unwrap().aliases.insert("02:00:00:00:00:0d".into());
+        s.split(C, "02:00:00:00:00:0d").unwrap();
+        assert!(!s.devices["02:00:00:00:00:0d"].trusted);
+        assert_eq!(s.devices.len(), 4);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn removed_devices_can_be_put_back() {
+        let (dir, mut s) = temp_store("remove");
+        for (i, m) in [A, B, C].into_iter().enumerate() {
+            s.observe(m, Ipv4Addr::new(10, 0, 0, i as u8 + 1), "arp", 0);
+        }
+        s.devices.get_mut(A).unwrap().is_gateway = true;
+        s.devices.get_mut(B).unwrap().label = Some("Tablet".into());
+        s.devices.get_mut(B).unwrap().trusted = true;
+        assert_eq!(s.remove(&[A, B, C].map(String::from)), 2);
+        assert_eq!(s.devices.len(), 1, "routers stay");
+        // One comes back by itself before the undo.
+        assert!(s.observe(B, Ipv4Addr::new(10, 0, 0, 9), "arp", 60 * MIN).is_new);
+        assert_eq!(s.undo_remove(), 2);
+        assert_eq!(s.undo_remove(), 0);
+        let b = &s.devices[B];
+        assert_eq!((b.label.as_deref(), b.trusted, b.ip.as_str(), b.last_seen), (Some("Tablet"), true, "10.0.0.9", 60 * MIN));
+        assert_eq!(b.first_seen, 0);
+        s.trust(&[C.to_string()]);
+        assert!(s.devices[C].trusted && !s.devices[A].trusted);
         std::fs::remove_dir_all(dir).ok();
     }
 
