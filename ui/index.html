@@ -7,76 +7,74 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <a class="skip-link" href="#view-title">Skip to the page</a>
   <div class="app">
-    <aside class="sidebar">
+    <header class="appbar">
       <div class="brand">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><circle cx="12" cy="12" r="5.5"/><path d="M12 12 18.7 5.3"/><circle class="blip" cx="16.2" cy="8.3" r="1.6"/></svg>
         <span>NetWatch</span>
       </div>
-      <nav class="sidenav" aria-label="Pages">
-          <button class="nav-item" data-view="overview">Overview</button>
-          <button class="nav-item" data-view="timeline">Activity</button>
-          <button class="nav-item" data-view="devices">Devices<span class="count" id="nav-devices"></span></button>
-          <button class="nav-item sub" data-view="map">Network map</button>
-          <button class="nav-item" data-view="network">Connection<span class="count" id="nav-network"></span></button>
-          <button class="nav-item sub" data-view="usage">Data usage</button>
-          <button class="nav-item sub" data-view="wifi">Wi-Fi channels</button>
-          <button class="nav-item sub" data-view="history">History</button>
-          <button class="nav-item sub" data-view="tools">Tools</button>
-          <button class="nav-item" data-view="bluetooth">Bluetooth<span class="count alert" id="nav-bluetooth"></span></button>
-          <button class="nav-item" data-view="traffic">Traffic</button>
-          <button class="nav-item sub" data-view="connections">Open connections</button>
-          <button class="nav-item" data-view="security">Security<span class="count alert" id="nav-security"></span></button>
-          <button class="nav-item sub" data-view="alerts">Alert history</button>
-          <button class="nav-item sub" data-view="audit">Audits</button>
+      <nav class="topnav" aria-label="Sections">
+        <button class="nav-item active" data-group="overview">Overview</button>
+        <button class="nav-item" data-group="activity">Activity</button>
+        <button class="nav-item" data-group="devices">Devices<span class="count" id="nav-devices"></span></button>
+        <button class="nav-item" data-group="network">Network<span class="count" id="nav-network"></span></button>
+        <button class="nav-item" data-group="bluetooth">Bluetooth<span class="count alert" id="nav-bluetooth"></span></button>
+        <button class="nav-item" data-group="traffic">Traffic</button>
+        <button class="nav-item" data-group="security">Security<span class="count alert" id="nav-security"></span></button>
       </nav>
-      <div class="side-foot">
-        <span class="side-status" id="capture-pill"></span>
-        <span class="side-net" id="net-summary"></span>
-        <button class="nav-item" data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings</button>
+      <div class="appbar-right">
+        <button class="search-btn" data-action="palette" aria-label="Search (Command K)">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><span>Search</span><kbd>⌘K</kbd>
+        </button>
+        <span class="pill" id="capture-pill"></span>
+        <button class="btn primary" id="scan-btn">Scan network</button>
+        <button class="icon-btn" data-view="settings" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        </button>
       </div>
-    </aside>
+    </header>
 
     <main>
       <div class="page">
       <header class="page-head">
         <div>
-          <h1 id="view-title" tabindex="-1">Overview</h1>
+          <h1 id="view-title">Overview</h1>
           <p class="page-sub" id="view-sub"></p>
         </div>
         <div class="page-head-right">
           <span class="scan-phase" id="scan-phase"></span>
-          <button class="search-btn" data-action="palette" aria-label="Search">
-          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><span>Search</span><kbd>⌘K</kbd>
-        </button>
-          <button class="btn primary" id="scan-btn">Scan network</button>
+          <span class="net-chip" id="net-summary"></span>
         </div>
       </header>
+      <nav class="subnav" id="subnav" hidden aria-label="Pages in this section"></nav>
 
-      <div class="banner" id="capture-banner" role="status" hidden></div>
+      <div class="banner" id="capture-banner" hidden></div>
 
       <!-- Overview -->
       <section class="view" id="view-overview">
-        <div class="tiles strip" id="tiles"></div>
-        <div class="grid-2 wide-left">
-          <div class="panel" id="ov-attention"></div>
+        <div class="tiles" id="tiles"></div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2 id="ov-chart-title">Throughput</h2>
+            <div class="legend" id="ov-legend"></div>
+          </div>
+          <div class="chart" id="ov-chart"></div>
+        </div>
+        <div class="grid-2">
+          <div class="panel" id="ov-score"></div>
           <div class="panel">
-            <div class="panel-head"><h2>Recent activity</h2><button class="btn link" data-goto="timeline">Full log</button></div>
-            <div id="ov-activity"></div>
+            <div class="panel-head"><h2>What your connection is good for</h2><button class="btn link" data-goto="network">Details</button></div>
+            <div id="ov-ready"></div>
           </div>
         </div>
-        <div class="grid-2 wide-left">
+        <div class="grid-2">
           <div class="panel">
-            <div class="panel-head">
-              <h2 id="ov-chart-title">Throughput</h2>
-              <div class="legend" id="ov-legend"></div>
-            </div>
-            <div class="chart" id="ov-chart"></div>
+            <div class="panel-head"><h2>Recent alerts</h2><button class="btn link" data-goto="alerts">View all</button></div>
+            <div id="ov-alerts"></div>
           </div>
           <div class="panel">
-            <div class="panel-head"><h2>Good enough for</h2><button class="btn link" data-goto="network">Connection</button></div>
-            <div id="ov-ready"></div>
+            <div class="panel-head"><h2>Newest devices</h2><button class="btn link" data-goto="devices">View all</button></div>
+            <div id="ov-devices"></div>
           </div>
         </div>
       </section>
@@ -100,47 +98,22 @@
 
       <!-- Security checkup -->
       <section class="view" id="view-security" hidden>
-        <div class="grid-2 wide-left sec-split">
-          <div class="panel">
-            <div class="panel-head"><h2 id="sec-title">Needs you</h2>
-              <div class="seg small" id="sec-filter" role="group" aria-label="Filter checks">
-                <button data-f="open" class="on">Needs you</button>
-                <button data-f="note">Tidy up</button>
-                <button data-f="info">Not checked</button>
-              </div>
-            </div>
-            <div class="sec-items" id="sec-list"></div>
-          </div>
-          <div class="panel" id="sec-detail"></div>
-        </div>
+        <div class="panel sec-summary" id="sec-summary"></div>
         <div class="panel">
-          <div class="panel-head"><h2 id="sec-passed-title"></h2><span class="muted small">Click one to see what was checked</span></div>
-          <div class="passed" id="sec-passed"></div>
-        </div>
-        <div class="grid-2 wide-left">
-          <div class="panel">
-            <div class="panel-head"><h2>Devices to look at first</h2>
-              <div class="row">
-                <button class="btn small" data-action="export-incident">Export incident JSON</button>
-                <button class="btn link" data-goto="map" id="sec-risk-map">See on the map</button>
-              </div>
+          <div class="panel-head"><h2>Devices to look at first <span class="muted">· risk from open ports, port forwards, alerts and trust</span></h2>
+            <div class="row">
+              <button class="btn small" data-action="export-incident">Export incident JSON</button>
+              <button class="btn link" data-goto="map" id="sec-risk-map">See on the map</button>
             </div>
-            <div id="sec-risky"></div>
           </div>
-          <div class="panel" id="ov-score"></div>
+          <div id="sec-risky"></div>
         </div>
+        <div id="sec-list"></div>
         <p class="muted small">NetWatch checks what it can see from this computer. It can't check your router's admin password or firmware version; log in to the router to confirm those are up to date and not the defaults.</p>
       </section>
 
       <!-- Security audits -->
       <section class="view" id="view-audit" hidden>
-        <div class="seg set-tabs" id="audit-tabs" role="group" aria-label="Audit">
-          <button data-f="ports" class="on">Open ports</button>
-          <button data-f="listeners">Listening apps</button>
-          <button data-f="launch">Startup items</button>
-          <button data-f="network">DNS and Wi-Fi</button>
-          <button data-f="certs">Certificates</button>
-        </div>
         <div id="audit-body"></div>
         <p class="muted small">The audits only look at your own network and this computer: devices on your Wi-Fi, apps and startup items here, your router's settings, and the sites you chose to watch. Turn each one on or off in Settings.</p>
       </section>
@@ -158,73 +131,38 @@
           </div>
           <span class="spacer"></span>
           <button class="btn" data-action="export-devices">Export CSV</button>
-          <button class="btn" id="undo-remove" data-action="undo-remove" hidden>Undo removal</button>
-          <button class="btn" data-action="clean-up">Clean up…</button>
-          <button class="btn" id="trust-all">Trust all…</button>
+          <button class="btn" id="trust-all">Trust all</button>
         </div>
         <div class="panel flush">
-          <div class="scroll page-scroll">
           <table class="table" id="dev-table">
             <thead><tr><th></th><th>Device</th><th>IP address</th><th>MAC address</th><th>Details</th><th class="num">Latency</th><th>Last seen</th><th>Trusted</th></tr></thead>
             <tbody></tbody>
           </table>
-          </div>
           <div class="empty" id="dev-empty" hidden></div>
         </div>
       </section>
 
       <!-- Network -->
       <section class="view" id="view-network" hidden>
-        <div class="tiles strip" id="net-tiles"></div>
+        <div class="tiles" id="net-tiles"></div>
         <div class="panel" id="mobile-panel" hidden>
           <div class="panel-head"><h2>Mobile connection <span class="muted">· from your hotspot, checked every 30 seconds</span></h2></div>
           <div class="usage-summary" id="mobile-now"></div>
           <h3 class="sub-head" style="margin-top:4px">Recent changes</h3>
           <div id="mobile-log"></div>
         </div>
-        <div class="grid-2 wide-left">
-          <div class="panel">
-            <div class="panel-head">
-              <h2>Ping <span class="muted">· last hour</span></h2>
-              <div class="legend" id="health-legend"></div>
-            </div>
-            <div class="chart" id="health-chart"></div>
-            <div class="muted small chart-foot" id="health-foot"></div>
-          </div>
-          <div class="panel">
-            <div class="panel-head"><h2>Outages</h2><button class="btn link" data-goto="history">History</button></div>
-            <div class="scroll outage-scroll" id="outage-list"></div>
-          </div>
+        <div class="panel">
+          <div class="panel-head"><h2>What your connection is good for</h2><button class="btn small" data-action="speed-test">Run speed test</button></div>
+          <div id="net-ready"></div>
         </div>
-        <div class="grid-3">
-          <div class="panel">
-            <div class="panel-head"><h2>Router</h2></div>
-            <dl class="facts compact narrow" id="router-facts"></dl>
-            <div id="router-note"></div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Connection quality <span class="muted">· ping time, last hour</span></h2>
+            <div class="legend" id="health-legend"></div>
           </div>
-          <div class="panel">
-            <div class="panel-head"><h2>Wi-Fi</h2><button class="btn link" data-goto="wifi">Channels</button></div>
-            <dl class="facts compact narrow" id="wifi-facts"></dl>
-            <div id="wifi-note"></div>
-          </div>
-          <div class="panel">
-            <div class="panel-head"><h2>Speed tests</h2><button class="btn small" id="speed-btn" data-action="speed-test">Run now</button></div>
-            <div id="speed-box"></div>
-          </div>
+          <div class="chart" id="health-chart"></div>
+          <div class="muted small chart-foot" id="health-foot"></div>
         </div>
-        <details class="more">
-          <summary>More details: provider, port forwards, this computer, nearby networks</summary>
-          <div class="grid-2">
-            <div class="panel"><div class="panel-head"><h2>Internet provider</h2></div><dl class="facts compact" id="internet-facts"></dl></div>
-            <div class="panel"><div class="panel-head"><h2>This computer</h2></div><dl class="facts compact" id="this-computer"></dl></div>
-            <div class="panel"><div class="panel-head"><h2>Port forwards</h2></div><div id="forwards"></div></div>
-            <div class="panel"><div class="panel-head"><h2>Nearby networks</h2></div><div id="nearby"></div></div>
-          </div>
-        </details>
-      </section>
-
-      <!-- Data usage -->
-      <section class="view" id="view-usage" hidden>
         <div class="panel">
           <div class="panel-head">
             <h2>Data usage <span class="muted">· whole network, from your router</span></h2>
@@ -246,11 +184,21 @@
           </div>
           <div class="chart short" id="live-chart"></div>
         </div>
-        <p class="muted small">These are your router's own counters, so they cover every device on the network. On a plan with a data cap, <button class="btn link small" data-goto="settings" data-tab="data">set your allowance</button> to get a forecast and a warning before it runs out.</p>
-      </section>
-
-      <!-- Tools -->
-      <section class="view" id="view-tools" hidden>
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>Router</h2></div>
+            <dl class="facts compact" id="router-facts"></dl>
+            <div id="router-note"></div>
+            <h3 class="sub-head">Port forwards</h3>
+            <div id="forwards"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Internet</h2></div>
+            <dl class="facts compact" id="internet-facts"></dl>
+            <h3 class="sub-head">Speed test</h3>
+            <div id="speed-box"></div>
+          </div>
+        </div>
         <div class="panel">
           <div class="panel-head"><h2>Watched hosts</h2>
             <div class="row"><input type="search" id="watch-input" placeholder="example.com or host:port" aria-label="Host to watch" class="small-input wide"><button class="btn" data-action="add-watch">Watch</button></div>
@@ -273,6 +221,20 @@
           <div class="panel-head"><h2>VPN and DNS leak check</h2></div>
           <div id="leak-box"></div>
         </div>
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>Wi-Fi</h2></div>
+            <dl class="facts compact" id="wifi-facts"></dl>
+            <div id="wifi-note"></div>
+            <div id="nearby"></div>
+            <h3 class="sub-head">This computer</h3>
+            <dl class="facts compact" id="this-computer"></dl>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Outages</h2></div>
+            <div id="outage-list"></div>
+          </div>
+        </div>
       </section>
 
       <!-- Bluetooth and nearby -->
@@ -293,23 +255,17 @@
               <button class="cat-chip" data-mf="wifi">Wi-Fi</button>
             </div>
             <div class="btmap" id="bt-map"></div>
-            <details class="more">
-              <summary>How the map works</summary>
-              <p class="muted small">Distance is estimated from signal strength, so walls and bodies can make it off by two times or more. This computer has one antenna and can't tell which way a signal comes from, so devices are grouped by type within each band, not placed by direction. Hover a mark for details; click a Bluetooth device to open it.</p>
-            </details>
+            <p class="muted small" style="margin:10px 0 0">Distance is estimated from signal strength, so walls and bodies can make it off by two times or more. This computer has one antenna and can't tell which way a signal comes from, so devices are grouped by type within each band, not placed by direction. Hover a mark for details; click a Bluetooth device to open it.</p>
           </div>
           <div class="panel">
-            <div class="panel-head"><h2>Your devices</h2><span class="muted small" id="bt-controller"></span></div>
-            <div class="scroll your-scroll" id="bt-yours"></div>
-            <details class="more">
-              <summary>What is recorded</summary>
-              <p class="muted small">The time is how long each device was nearby today. Only devices you've paired or marked as yours are recorded, and only on this computer. Phones and tags change their Bluetooth address every so often, so an unpaired device may split into several entries.</p>
-            </details>
+            <div class="panel-head"><h2>Your devices nearby today</h2></div>
+            <div id="bt-today"></div>
+            <p class="muted small" style="margin:10px 0 0">Only devices you've paired or marked as yours are recorded, and only on this computer. Phones and tags change their Bluetooth address every so often, so an unpaired device may split into several entries.</p>
           </div>
         </div>
         <div class="panel flush">
           <div class="panel-head pad">
-            <h2>Other Bluetooth devices nearby</h2>
+            <h2>Nearby Bluetooth devices</h2>
             <div class="seg small" id="ble-filter" role="group" aria-label="Filter nearby devices">
               <button data-f="all" class="on">All</button>
               <button data-f="named">Named</button>
@@ -324,6 +280,11 @@
             </table>
             <div class="empty" id="nearby-empty"></div>
           </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2>Your Bluetooth devices</h2><span class="muted small" id="bt-controller"></span></div>
+          <div id="paired"></div>
         </div>
       </section>
 
@@ -363,9 +324,9 @@
         <div class="map-menu" id="map-menu" hidden></div>
       </section>
 
-      <!-- Wi-Fi channels page -->
+      <!-- Wi-Fi analyzer -->
       <section class="view" id="view-wifi" hidden>
-        <div class="tiles strip" id="wifi-tiles"></div>
+        <div class="tiles" id="wifi-tiles"></div>
         <div class="panel">
           <div class="panel-head"><h2>2.4 GHz channels</h2><div class="legend" id="wifi24-legend"></div></div>
           <div class="chart tall" id="wifi24-chart"></div>
@@ -387,10 +348,8 @@
           </div>
           <span class="spacer"></span>
           <span class="muted small" id="hist-note"></span>
-          <button class="btn" data-action="connection-report" title="Outages, latency and speed tests from the last 30 days, with nothing about your devices">Report for your provider</button>
         </div>
-        <div class="tiles strip" id="hist-tiles"></div>
-        <div class="grid-2">
+        <div class="tiles" id="hist-tiles"></div>
         <div class="panel">
           <div class="panel-head"><h2>Best time of day <span class="muted">· last 30 days</span></h2>
             <div class="seg small" id="heat-metric" role="group" aria-label="Heatmap shows">
@@ -403,8 +362,6 @@
           <div class="panel-head"><h2>Internet latency</h2><div class="legend" id="hist-lat-legend"></div></div>
           <div class="chart tall" id="hist-lat-chart"></div>
         </div>
-        </div>
-        <div class="grid-2">
         <div class="panel">
           <div class="panel-head"><h2>Packet loss</h2></div>
           <div class="chart" id="hist-loss-chart"></div>
@@ -412,7 +369,6 @@
         <div class="panel">
           <div class="panel-head"><h2>Whole-network throughput</h2><div class="legend" id="hist-tp-legend"></div></div>
           <div class="chart" id="hist-tp-chart"></div>
-        </div>
         </div>
         <div class="panel" id="hist-speed-panel">
           <div class="panel-head"><h2>Speed tests</h2><div class="legend" id="hist-sp-legend"></div></div>
@@ -426,7 +382,6 @@
 
       <!-- Traffic -->
       <section class="view" id="view-traffic" hidden>
-        <div class="grid-2">
         <div class="panel">
           <div class="panel-head">
             <h2>Throughput <span class="muted">· last 5 minutes</span></h2>
@@ -434,27 +389,22 @@
           </div>
           <div class="chart tall" id="tr-chart"></div>
         </div>
-        <div class="panel flush" id="apps-panel">
+        <div class="panel flush" id="apps-panel" hidden>
           <div class="panel-head pad"><h2>Apps on this computer</h2><span class="muted" id="apps-totals"></span></div>
-          <div class="scroll traffic-scroll">
           <table class="table compact" id="apps-table">
-            <thead><tr><th>App</th><th class="num">Down now</th><th class="num">Up now</th><th class="num">Total down</th><th class="num">Total up</th></tr></thead>
+            <thead><tr><th>App</th><th class="num">Download now</th><th class="num">Upload now</th><th class="num">Downloaded</th><th class="num">Uploaded</th><th class="bar-col">Share</th></tr></thead>
             <tbody></tbody>
           </table>
           <div class="empty" id="apps-empty" hidden></div>
-          </div>
-        </div>
         </div>
         <div class="grid-2 wide-left">
           <div class="panel flush">
             <div class="panel-head pad"><h2>Top hosts</h2><span class="muted" id="tr-totals"></span></div>
-            <div class="scroll traffic-scroll">
             <table class="table compact" id="host-table">
               <thead><tr><th>Remote host</th><th>Ports</th><th class="num">In</th><th class="num">Out</th><th class="bar-col">Share</th><th></th></tr></thead>
               <tbody></tbody>
             </table>
             <div class="empty" id="host-empty" hidden></div>
-            </div>
           </div>
           <div class="panel flush">
             <div class="panel-head pad">
@@ -467,7 +417,7 @@
                 <input type="search" id="dns-search" placeholder="Filter…" aria-label="Filter DNS lookups">
               </div>
             </div>
-            <div class="scroll traffic-scroll" id="dns-list"></div>
+            <div class="scroll" id="dns-list"></div>
           </div>
         </div>
       </section>
@@ -485,12 +435,10 @@
           <span class="muted" id="conn-count"></span>
         </div>
         <div class="panel flush">
-          <div class="scroll page-scroll">
           <table class="table compact" id="conn-table">
             <thead><tr><th>Process</th><th>Proto</th><th>Local</th><th>Remote</th><th>State</th><th></th></tr></thead>
             <tbody></tbody>
           </table>
-          </div>
           <div class="empty" id="conn-empty" hidden></div>
         </div>
       </section>
@@ -509,7 +457,6 @@
             <button data-f="medium">Medium</button>
             <button data-f="low">Low</button>
           </div>
-          <label class="check-label"><input type="checkbox" id="alert-routine"> Show routine</label>
           <span class="spacer"></span>
           <button class="btn" data-action="export-incident">Export incident JSON</button>
           <button class="btn" id="ack-all">Acknowledge all</button>
@@ -520,50 +467,20 @@
 
       <!-- Settings -->
       <section class="view" id="view-settings" hidden>
-        <div class="seg set-tabs" id="set-tabs" role="group" aria-label="Settings section">
-          <button data-f="general" class="on">General</button>
-          <button data-f="alerts">Alerts</button>
-          <button data-f="monitoring">Monitoring</button>
-          <button data-f="lists">Threat lists</button>
-          <button data-f="blocked">Blocked</button>
-          <button data-f="data">Data and speed tests</button>
-          <button data-f="advanced">Advanced</button>
-        </div>
-        <div class="panel" data-set="monitoring">
+        <div class="panel">
           <div class="panel-head"><h2>Traffic capture</h2></div>
           <p class="muted">Capture reads packets to and from this computer, plus broadcast traffic every device on the LAN receives (ARP, DHCP). That powers traffic stats, the DNS log, and the spoofing, rogue-DHCP, port-scan and malware-lookup detectors. Other devices' private traffic isn't visible from a laptop on a switched or Wi-Fi network — to watch the whole network, run NetWatch on a machine connected to a mirrored switch port.</p>
           <div class="row" id="capture-settings"></div>
         </div>
-        <div class="panel" id="prefs" data-set="general">
+        <div class="panel" id="prefs">
           <div class="panel-head"><h2>General</h2></div>
           <dl class="facts">
             <dt><label for="pref-theme">Appearance</label></dt>
             <dd><select id="pref-theme">
               <option value="light">Light</option>
               <option value="dark">Dark</option>
-              <option value="system">Match the system</option>
+              <option value="system">Match macOS</option>
             </select></dd>
-            <dt><label for="pref-tray-text" id="tray-text-label">Menu-bar text</label></dt>
-            <dd><select id="pref-tray-text">
-              <option value="off" id="tray-text-off">Icon only</option>
-              <option value="speed">Download and upload speed</option>
-              <option value="devices">Devices online and latency</option>
-            </select>
-            <div class="muted small" id="tray-text-hint" style="margin-top:4px">Shown beside the menu-bar icon and updated every 2 seconds. Click the icon for the mini dashboard.</div></dd>
-            <dt>Keep running when closed</dt>
-            <dd class="row"><button class="switch" role="switch" id="pref-keep" data-pref="1" aria-checked="true" aria-label="Keep running when closed"></button>
-              <span class="muted small" id="keep-hint">Closing the window leaves NetWatch monitoring from the menu bar. Quit from its menu.</span></dd>
-            <dt>Open at login</dt>
-            <dd class="row"><button class="switch" role="switch" id="pref-login" data-pref="1" aria-checked="true" aria-label="Open at login"></button>
-              <span class="muted small" id="login-hint">Starts quietly in the menu bar. If you move NetWatch, open it once from its new place.</span></dd>
-            <dt>Look up public IP and provider</dt>
-            <dd class="row"><button class="switch" role="switch" id="pref-public" data-pref="1" aria-checked="true" aria-label="Look up public IP"></button>
-              <span class="muted small">One request to ipinfo.io per hour.</span></dd>
-          </dl>
-        </div>
-        <div class="panel" id="notify-prefs" data-set="alerts">
-          <div class="panel-head"><h2>Notifications</h2></div>
-          <dl class="facts">
             <dt><label for="pref-notify">System notifications</label></dt>
             <dd><select id="pref-notify">
               <option value="high">High-severity alerts only</option>
@@ -572,29 +489,41 @@
               <option value="off">Off</option>
             </select>
             <div class="muted small" style="margin-top:4px">Shown when the NetWatch window isn't in front. Devices you watch always notify when they join or leave, unless this is off.</div></dd>
+            <dt><label for="pref-tray-text">Menu-bar text</label></dt>
+            <dd><select id="pref-tray-text">
+              <option value="off">Icon only</option>
+              <option value="speed">Download and upload speed</option>
+              <option value="devices">Devices online and latency</option>
+            </select>
+            <div class="muted small" style="margin-top:4px">Shown beside the menu-bar icon and updated every 2 seconds. Click the icon for the mini dashboard.</div></dd>
+            <dt>Keep running when closed</dt>
+            <dd class="row"><button class="switch" role="switch" id="pref-keep" data-pref="1" aria-checked="true" aria-label="Keep running when closed"></button>
+              <span class="muted small">Closing the window leaves NetWatch monitoring from the menu bar. Quit from its menu.</span></dd>
+            <dt>Open at login</dt>
+            <dd class="row"><button class="switch" role="switch" id="pref-login" data-pref="1" aria-checked="true" aria-label="Open at login"></button>
+              <span class="muted small">Starts quietly in the menu bar. If you move NetWatch, open it once from its new place.</span></dd>
             <dt>Morning summary</dt>
             <dd class="row"><button class="switch" role="switch" id="pref-summary" data-pref="1" aria-checked="true" aria-label="Morning summary"></button>
               <span class="muted small">A notification at 8 am with yesterday's data use, outages, new devices and alerts.</span></dd>
+            <dt>Look up public IP and provider</dt>
+            <dd class="row"><button class="switch" role="switch" id="pref-public" data-pref="1" aria-checked="true" aria-label="Look up public IP"></button>
+              <span class="muted small">One request to ipinfo.io per hour.</span></dd>
           </dl>
         </div>
-        <div class="panel" data-set="alerts">
-          <div class="panel-head"><h2>Muted alerts</h2></div>
-          <div id="mute-list"></div>
-        </div>
-        <div class="panel" id="location-prefs" data-set="monitoring">
+        <div class="panel" id="location-prefs">
           <div class="panel-head"><h2>Location</h2></div>
-          <p class="muted small">NetWatch uses your location only to show nearby Wi-Fi network names and to warn you if an unknown tracker travels with you. It never leaves this computer: it is kept in memory, never saved or sent anywhere, and never recorded alongside other people's Wi-Fi networks or Bluetooth devices.</p>
+          <p class="muted small">NetWatch uses your location only to show nearby Wi-Fi network names and to warn you if an unknown tracker travels with you. It never leaves this Mac: it is kept in memory, never saved or sent anywhere, and never recorded alongside other people's Wi-Fi networks or Bluetooth devices.</p>
           <dl class="facts">
             <dt>Use Location Services</dt>
             <dd class="row"><button class="switch" role="switch" id="pref-location" data-pref="1" aria-checked="false" aria-label="Use Location Services"></button>
-              <span class="muted small">Turning it on makes macOS ask for permission; Windows and Linux don't use it. Wi-Fi names and BSSIDs appear in the Wi-Fi channels page, the Connection page and the look-alike Wi-Fi check. The tracker warning also needs the nearby Bluetooth scan: if an unknown tracker is near this computer before and after it moved 1 km or more over 15 minutes or more, that's a High alert. Without Location, it goes by moving to a different network instead.</span></dd>
+              <span class="muted small">Turning it on makes macOS ask for permission. Wi-Fi names and BSSIDs appear in the Wi-Fi analyzer, the Connection page and the look-alike Wi-Fi check. The tracker warning also needs the nearby Bluetooth scan: if an unknown tracker is near this Mac before and after it moved 1 km or more over 15 minutes or more, that's a High alert.</span></dd>
             <dt>Permission</dt>
             <dd id="location-status"></dd>
           </dl>
         </div>
-        <div class="panel" id="audit-prefs" data-set="monitoring">
+        <div class="panel" id="audit-prefs">
           <div class="panel-head"><h2>Security audits</h2></div>
-          <p class="muted small">Checks of your own network and this computer, with results on the Security → Audits page. Each one takes a baseline the first time it looks and alerts on changes after that.</p>
+          <p class="muted small">Checks of your own network and this computer, with results on the Security → Audit page. Each one takes a baseline the first time it looks and alerts on changes after that.</p>
           <dl class="facts">
             <dt>Weekly port audit</dt>
             <dd class="row"><button class="switch" role="switch" id="pref-port-audit" data-pref="1" aria-checked="true" aria-label="Weekly port audit"></button>
@@ -604,7 +533,7 @@
               <span class="muted small">Alerts when an app on this computer starts accepting connections from the network.</span></dd>
             <dt>Startup items</dt>
             <dd class="row"><button class="switch" role="switch" id="pref-launch-watch" data-pref="1" aria-checked="true" aria-label="Startup items"></button>
-              <span class="muted small">Alerts when a new program is set to start by itself. Serious if it runs from a temporary or hidden folder or, on macOS, isn't properly signed.</span></dd>
+              <span class="muted small">Alerts when a launch agent or daemon is added (macOS). Serious if it runs from a temporary or hidden folder or isn't properly signed.</span></dd>
             <dt>DNS and router changes</dt>
             <dd class="row"><button class="switch" role="switch" id="pref-dns-watch" data-pref="1" aria-checked="true" aria-label="DNS and router changes"></button>
               <span class="muted small">Alerts when this network's DNS servers change to ones it never used, or its DHCP server changes.</span></dd>
@@ -616,7 +545,7 @@
               <span class="muted small">Checks the HTTPS certificates of watched sites every 6 hours, and once a day whether something is intercepting HTTPS.</span></dd>
           </dl>
         </div>
-        <div class="panel" id="export-prefs" data-set="advanced">
+        <div class="panel" id="export-prefs">
           <div class="panel-head"><h2>Expert mode &amp; log export</h2></div>
           <p class="muted small">For people who want the technical picture, or who collect logs elsewhere. New alerts can be written to a file and sent to a SIEM or log collector; nothing leaves this computer unless you enter an address below.</p>
           <dl class="facts">
@@ -639,7 +568,7 @@
               <div class="muted small" style="margin-top:4px">Each new alert goes to this address as a syslog message (RFC 5424) over UDP, for example siem.lan:514. Leave it empty to switch this off. Only that address is ever contacted.</div></dd>
           </dl>
         </div>
-        <div class="panel" id="data-plan" data-set="data">
+        <div class="panel" id="data-plan">
           <div class="panel-head"><h2>Data allowance</h2><button class="btn" id="pref-save-plan">Save</button></div>
           <p class="muted small">If your internet plan has a monthly data cap (common on 4G and 5G), NetWatch alerts at 80% and 100% of it, using your router's counters. It also forecasts where the month is heading and warns once if you're on course to go over.</p>
           <dl class="facts">
@@ -661,40 +590,17 @@
               <div class="muted small" style="margin-top:4px" id="speedtest-note"></div></dd>
           </dl>
         </div>
-        <div class="panel" data-set="lists">
-          <div class="panel-head"><h2>Threat lists</h2><button class="btn" id="update-feeds">Update now</button></div>
-          <p class="muted small">Lookups and connections that match these lists raise a High alert. Each list refreshes daily.</p>
-          <div id="feed-lists"></div>
-          <dl class="facts" id="feed-facts" style="margin-top:14px"></dl>
+        <div class="panel">
+          <div class="panel-head"><h2>Threat intelligence</h2><button class="btn" id="update-feeds">Update now</button></div>
+          <dl class="facts" id="feed-facts"></dl>
+          <p class="muted small">Sources: abuse.ch URLhaus (malware domains), abuse.ch Feodo Tracker (botnet servers), abuse.ch ThreatFox (malware domains and botnet command-and-control servers), and the Wireshark manufacturer database (device vendors). Lists refresh daily, except the larger ThreatFox domain list, which waits 3 days between downloads, even when you press Update now, to save data.</p>
         </div>
-        <div class="panel" data-set="lists" id="feed-key-panel">
-          <div class="panel-head"><h2>ThreatFox key <span class="muted">· optional</span></h2><button class="btn" data-url="https://auth.abuse.ch/">Get a free key</button></div>
-          <p class="muted small">ThreatFox adds recently reported malware domains and botnet servers. Since October 2026 abuse.ch only shares it with people who have a free Auth-Key. The key is stored on this computer in a file only you can read, and is only sent to ThreatFox.</p>
-          <div class="row">
-            <input type="password" id="feed-key" class="small-input wide" aria-label="abuse.ch Auth-Key" autocomplete="off" spellcheck="false">
-            <button class="btn" data-action="save-feed-key">Save key</button>
-            <button class="btn danger-ghost" data-action="remove-feed-key" id="feed-key-remove" hidden>Remove key</button>
-          </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Your blocklist</h2><button class="btn" id="save-custom">Save</button></div>
+          <p class="muted small">One domain or IP per line. Lookups of these domains (and their subdomains) or traffic with these IPs raise an alert. Lines starting with # are ignored.</p>
+          <textarea id="custom-list" rows="7" spellcheck="false" placeholder="# Example&#10;tracker.example.com&#10;203.0.113.50"></textarea>
         </div>
-        <div class="panel" data-set="lists">
-          <div class="panel-head"><h2>Your alert list</h2><button class="btn" id="save-custom">Save</button></div>
-          <p class="muted small">One domain or IP per line. Lookups of these domains (and their subdomains) or traffic with these IPs raise a High alert. This only alerts: to stop connections, use <button class="btn link small" data-goto="settings" data-tab="blocked">Blocked</button>. Lines starting with # are ignored.</p>
-          <textarea id="custom-list" aria-label="Your alert list" rows="7" spellcheck="false" placeholder="# Example&#10;tracker.example.com&#10;203.0.113.50"></textarea>
-        </div>
-        <div class="panel" data-set="blocked">
-          <div class="panel-head"><h2>Blocked on this computer</h2><div id="blocked-all"></div></div>
-          <p class="muted small">Stops traffic between this computer and a site, address or device, using the system's own firewall. Your other devices aren't affected. To block something for the whole home, use your router's settings.</p>
-          <div class="row" style="margin-bottom:12px">
-            <input type="search" id="block-input" class="small-input wide" placeholder="example.com or 203.0.113.50" aria-label="Site or address to block" autocomplete="off" spellcheck="false">
-            <button class="btn" id="block-add" data-action="block-add">Block…</button>
-            <span id="block-router"></span>
-            <span class="muted small" id="blocked-wait" hidden>Waiting for the administrator prompt…</span>
-          </div>
-          <div id="blocked-list"></div>
-          <p class="muted small" style="margin-top:12px">A site is blocked by the addresses it has when you block it (including its <span class="mono">www.</span> name). Other sites on the same addresses stop working here too, and a big site that changes addresses can slip through; Block again refreshes them. A browser VPN, proxy or iCloud Private Relay can also get around it.</p>
-          <p class="muted small" id="blocked-note"></p>
-        </div>
-        <div class="panel" data-set="general">
+        <div class="panel">
           <div class="panel-head"><h2>About</h2></div>
           <dl class="facts" id="about-facts"></dl>
         </div>
@@ -703,7 +609,7 @@
     </main>
   </div>
 
-  <aside class="drawer" id="drawer" hidden role="dialog" tabindex="-1" aria-labelledby="drawer-title">
+  <aside class="drawer" id="drawer" hidden aria-label="Device details">
     <div class="drawer-head">
       <h2 id="drawer-title"></h2>
       <button class="icon-btn" id="drawer-close" aria-label="Close">
@@ -713,7 +619,7 @@
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
 
-  <aside class="drawer" id="bt-drawer" hidden role="dialog" tabindex="-1" aria-labelledby="bt-drawer-title">
+  <aside class="drawer" id="bt-drawer" hidden aria-label="Bluetooth device details">
     <div class="drawer-head">
       <h2 id="bt-drawer-title"></h2>
       <button class="icon-btn" data-btclose aria-label="Close">
@@ -723,7 +629,7 @@
     <div class="drawer-body" id="bt-drawer-body"></div>
   </aside>
 
-  <aside class="locate" id="locate" hidden role="dialog" tabindex="-1" aria-label="Locate a Bluetooth device">
+  <aside class="locate" id="locate" hidden aria-label="Locate a Bluetooth device">
     <div class="drawer-head">
       <h2>Locate · <span id="locate-title"></span></h2>
       <div class="row"><button class="btn small" id="locate-beep" data-action="locate-beep">Beeps off</button>
@@ -733,10 +639,10 @@
   </aside>
 
   <div class="palette" id="palette" hidden>
-    <div class="palette-box" role="dialog" aria-modal="true" aria-label="Search NetWatch">
+    <div class="palette-box" role="dialog" aria-label="Search NetWatch">
       <div class="palette-search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-        <input type="text" id="palette-input" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-label="Search pages, devices and actions" placeholder="Search pages, devices and actions…" autocomplete="off" spellcheck="false"></div>
-      <div class="palette-list" id="palette-list" role="listbox" aria-label="Results"></div>
+        <input type="text" id="palette-input" placeholder="Search pages, devices and actions…" autocomplete="off" spellcheck="false"></div>
+      <div class="palette-list" id="palette-list"></div>
       <div class="palette-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span><span><kbd>⌘1</kbd>–<kbd>⌘7</kbd> sections</span></div>
     </div>
   </div>
@@ -744,7 +650,6 @@
   <div class="toasts" id="toasts" aria-live="polite"></div>
   <div class="tooltip" id="tooltip" hidden></div>
 
-  <script src="live.js"></script>
   <script src="network.js"></script>
   <script src="bluetooth.js"></script>
   <script src="security.js"></script>
@@ -754,8 +659,6 @@
   <script src="tools.js"></script>
   <script src="extras.js"></script>
   <script src="netmap.js"></script>
-  <script src="triage.js"></script>
-  <script src="block.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

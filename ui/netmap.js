@@ -176,7 +176,7 @@ function renderMap() {
     // Cluster titles sit above each group, so names go below in that layout.
     const below = NMAP.layout === "type" || y >= cy - 10;
     const colorCls = NMAP.color === "risk" ? ` risk-${risk.level}` : "";
-    nodes += `<g class="map-node ${st}${d.is_self ? " self" : ""}${colorCls}${dim ? " dim" : ""}${hit ? " hit" : ""}${pins[d.mac] ? " pinned" : ""}" data-mac="${esc(d.mac)}" data-node="${esc(d.mac)}" role="button" tabindex="0" aria-label="${esc(tipBits.filter(Boolean).join(" · "))}" transform="translate(${x} ${y})" data-tip="${esc(tipBits.filter(Boolean).join(" · "))}">
+    nodes += `<g class="map-node ${st}${d.is_self ? " self" : ""}${colorCls}${dim ? " dim" : ""}${hit ? " hit" : ""}${pins[d.mac] ? " pinned" : ""}" data-mac="${esc(d.mac)}" data-node="${esc(d.mac)}" transform="translate(${x} ${y})" data-tip="${esc(tipBits.filter(Boolean).join(" · "))}">
       <circle r="20"/>${placeIcon(ICONS[kind], 0, 0, 17)}
       ${NMAP.color === "risk" && risk.score ? `<text class="map-risk" x="0" y="34" text-anchor="middle">${risk.score}</text>` : `<circle class="map-status ${st}" cx="14" cy="-14" r="5"/>`}
       ${exposed.has(d.mac) ? `<g class="map-exposed" transform="translate(-15 -15)"><circle r="7"/><path d="M-3 0h6M0-3v6"/></g>` : ""}
@@ -184,13 +184,13 @@ function renderMap() {
       <text class="map-sub" x="0" y="${below ? (NMAP.color === "risk" && risk.score ? 64 : 50) : -42}" text-anchor="middle">${esc(d.is_self ? "This computer" : d.ip)}</text></g>`;
   }
   const gwName = NMAP.net ? networkName(NMAP.net) : "Router";
-  nodes += `<g class="map-node router"${gw ? ` data-mac="${esc(gw.mac)}" role="button" tabindex="0"` : ""} data-tip="${esc(`${gwName} · ${gw?.ip || ""}${isCur && state.mifi ? ` · ${state.mifi.generation}` : ""}`)}">
+  nodes += `<g class="map-node router"${gw ? ` data-mac="${esc(gw.mac)}"` : ""} data-tip="${esc(`${gwName} · ${gw?.ip || ""}${isCur && state.mifi ? ` · ${state.mifi.generation}` : ""}`)}">
     <circle cx="${cx}" cy="${cy}" r="30"/>${placeIcon(ICONS.router, cx, cy, 24)}
     <text class="map-label strong" x="${cx}" y="${cy + 48}" text-anchor="middle">${esc(gwName)}</text>
     <text class="map-sub" x="${cx}" y="${cy + 62}" text-anchor="middle">${esc(gw?.ip || "")}${isCur && state.mifi ? ` · ${esc(state.mifi.generation)}` : ""}</text></g>`;
 
   const vp = `translate(${NMAP.px} ${NMAP.py}) scale(${NMAP.zoom})`;
-  section(el).innerHTML = `<svg id="map-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="group" aria-label="Map of the devices on ${esc(gwName)}">
+  el.innerHTML = `<svg id="map-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="Map of the devices on ${esc(gwName)}">
     <rect class="map-bg" x="-5000" y="-5000" width="10000" height="10000"/>
     <g id="map-vp" transform="${vp}">${L.extras}${links}${nodes}</g></svg>
     ${devices.length ? "" : `<div class="map-empty">No devices recorded on this network yet.</div>`}`;
@@ -204,7 +204,7 @@ function renderMap() {
        ${NMAP.t == null ? `<span class="key"><i class="dot idle"></i>Asleep <b>${asleep}</b></span>` : ""}
        <span class="key"><i class="dot off"></i>Offline <b>${devices.length - online - asleep}</b></span>
        ${NMAP.t == null && isCur ? `<span class="key"><i class="line fast"></i>&lt;20 ms</span><span class="key"><i class="line ok"></i>&lt;80 ms</span><span class="key"><i class="line slow"></i>slower</span>` : ""}`;
-  section("#map-legend").innerHTML = legend + (exposed.size ? `<span class="key"><i class="line exposed"></i>Open to the internet <b>${exposed.size}</b></span>` : "");
+  $("#map-legend").innerHTML = legend + (exposed.size ? `<span class="key"><i class="line exposed"></i>Open to the internet <b>${exposed.size}</b></span>` : "");
 }
 
 function renderMapControls(nets) {
@@ -216,7 +216,7 @@ function renderMapControls(nets) {
   segOn($("#map-color"), $(`#map-color [data-f="${NMAP.color}"]`));
   const kinds = [...new Set(state.devices.filter((d) => !d.is_gateway && onNetwork(d, NMAP.net)).map((d) => deviceKind(d)[0]))]
     .sort((a, b) => KIND_ORDER.indexOf(a) - KIND_ORDER.indexOf(b));
-  section("#map-kinds").innerHTML = kinds.map((k) => `<button class="cat-chip${NMAP.kinds.has(k) ? " on" : ""}" data-mapkind="${k}">${ICONS[k]}${esc(KIND_NAMES[k])}</button>`).join("");
+  $("#map-kinds").innerHTML = kinds.map((k) => `<button class="cat-chip${NMAP.kinds.has(k) ? " on" : ""}" data-mapkind="${k}">${ICONS[k]}${esc(KIND_NAMES[k])}</button>`).join("");
   const range = $("#map-time");
   const now = Date.now();
   range.min = String(now - 7 * MAP_DAY);
@@ -400,12 +400,11 @@ function openMapMenu(mac, x, y) {
   const r = m.getBoundingClientRect();
   m.style.left = `${Math.min(x, window.innerWidth - r.width - 8)}px`;
   m.style.top = `${Math.min(y, window.innerHeight - r.height - 8)}px`;
-  showPanel(m, m.querySelector("button"));
 }
 
 function closeMapMenu() {
   const m = $("#map-menu");
-  if (m) hidePanel(m);
+  if (m) m.hidden = true;
 }
 
 async function mapAction(act, mac) {

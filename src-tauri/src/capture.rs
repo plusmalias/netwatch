@@ -4,8 +4,6 @@
 
 use crate::detect::{Analyzer, Event, TrafficSnapshot};
 use serde::Serialize;
-#[cfg(feature = "capture")]
-use std::{collections::HashSet, net::IpAddr};
 use std::net::Ipv4Addr;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -16,35 +14,26 @@ pub enum CaptureStatus {
     Stopped,
     Running { interface: String },
     NeedsPermission { message: String },
-    Unavailable {
-        message: String,
-        /// Only this connection can't be captured (a VPN tunnel), so another
-        /// one is worth a try. Otherwise it needs the user to act.
-        #[serde(skip)]
-        this_network: bool,
-    },
+    Unavailable { message: String },
     Error { message: String },
 }
 
-/// `own_ips` is asked once a second for this computer's current addresses;
-/// `None` keeps the ones the analyzer has.
 #[cfg(feature = "capture")]
-pub fn start<A, E, T, D>(
+pub fn start<E, T, D>(
     local_ip: Ipv4Addr,
     mut analyzer: Analyzer,
     stop: Arc<AtomicBool>,
-    mut own_ips: A,
     mut on_events: E,
     mut on_tick: T,
     on_exit: D,
 ) -> Result<String, CaptureStatus>
 where
-    A: FnMut() -> Option<HashSet<IpAddr>> + Send + 'static,
     E: FnMut(Vec<Event>) + Send + 'static,
     T: FnMut(TrafficSnapshot) + Send + 'static,
     D: FnOnce(Option<String>) + Send + 'static,
 {
     use crate::util::now_ms;
+    use std::net::IpAddr;
     use std::sync::atomic::Ordering;
 
     #[cfg(windows)]
@@ -52,7 +41,6 @@ where
         return Err(CaptureStatus::Unavailable {
             message: "Npcap isn't installed. Install it from npcap.com, then press Start capture."
                 .into(),
-            this_network: false,
         });
     }
 
@@ -74,10 +62,7 @@ where
         .map_err(classify)?;
     if cap.get_datalink() != pcap::Linktype::ETHERNET {
         return Err(CaptureStatus::Unavailable {
-            message: format!(
-                "{name} isn't an Ethernet or Wi-Fi interface, usually because a VPN is on, so its traffic can't be read. Capture starts again by itself when that changes."
-            ),
-            this_network: true,
+            message: format!("{name} isn't an Ethernet/Wi-Fi interface"),
         });
     }
 
@@ -103,9 +88,6 @@ where
                 let now = now_ms();
                 if now.saturating_sub(last_tick) >= 1000 {
                     last_tick = now;
-                    if let Some(ips) = own_ips() {
-                        analyzer.set_local_ips(ips);
-                    }
                     on_tick(analyzer.snapshot(now));
                 }
             }
@@ -118,18 +100,16 @@ where
 }
 
 #[cfg(not(feature = "capture"))]
-pub fn start<A, E, T, D>(
+pub fn start<E, T, D>(
     _local_ip: Ipv4Addr,
     _analyzer: Analyzer,
     _stop: Arc<AtomicBool>,
-    _own_ips: A,
     _on_events: E,
     _on_tick: T,
     _on_exit: D,
 ) -> Result<String, CaptureStatus> {
     Err(CaptureStatus::Unavailable {
         message: "This build of NetWatch was compiled without packet capture.".into(),
-        this_network: false,
     })
 }
 

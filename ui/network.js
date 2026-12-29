@@ -1,42 +1,7 @@
 "use strict";
-// The Connection page: connection quality, household data usage, the router,
+// The Network page: connection quality, household data usage, the router,
 // the internet side, Wi-Fi and the outage log. Shares helpers and `state`
 // with app.js, which loads after this file.
-
-// ------------------------------------------------------------------ this system
-
-// Loaded first, so every page can name things the way this system does.
-const OS = /Windows/.test(navigator.userAgent) ? "windows" : /Mac/.test(navigator.userAgent) ? "mac" : "linux";
-const THIS_PC = OS === "mac" ? "this Mac" : "this computer";
-const OS_NAME = { mac: "macOS", windows: "Windows", linux: "Linux" }[OS];
-const FIREWALL_HOW = {
-  mac: "Turn it on in System Settings → Network → Firewall.",
-  windows: "Turn it on for private and public networks in Windows Security → Firewall & network protection.",
-  linux: "Turn it on with your system's firewall tool, for example <code>sudo ufw enable</code> on Ubuntu.",
-}[OS];
-const BLUETOOTH_WHERE = { mac: "System Settings → Bluetooth", windows: "Settings → Bluetooth & devices", linux: "your Bluetooth settings" }[OS];
-// Settings texts about the tray icon, where they differ from the Mac wording in index.html.
-const TRAY_TEXT = {
-  mac: {},
-  windows: {
-    "tray-text-label": "Tray icon tooltip",
-    "tray-text-off": "Name only",
-    "tray-text-hint": "Shown when you point at the tray icon near the clock, and updated every 2 seconds. Click the icon for the mini dashboard.",
-    "keep-hint": "Closing the window leaves NetWatch monitoring from the system tray. Quit from its menu.",
-    "login-hint": "Starts quietly in the system tray.",
-  },
-  linux: {
-    "tray-text-label": "Tray icon text",
-    "tray-text-hint": "Shown beside the tray icon if your desktop supports it, and updated every 2 seconds. For the mini dashboard, click the icon and choose Open mini dashboard.",
-    "keep-hint": "Closing the window leaves NetWatch monitoring from the system tray. Quit from its menu.",
-    "login-hint": "Starts quietly in the system tray. If you move NetWatch, open it once from its new place.",
-  },
-}[OS];
-const NO_WIFI = "This computer isn't on Wi-Fi, or the first reading is still coming in." + {
-  mac: "",
-  windows: " If it is on Wi-Fi, allow desktop apps in Settings → Privacy & security → Location: Windows hides Wi-Fi details without it.",
-  linux: " NetWatch reads Wi-Fi details from NetworkManager, so they stay empty on systems without it.",
-}[OS];
 
 const DAY_MS = 86_400_000;
 
@@ -242,36 +207,13 @@ function locationNote() {
 function renderLocationStatus() {
   const st = state.location?.status;
   const h = locationHelp();
-  section("#location-status").innerHTML = !st || st === "off" ? '<span class="muted">Off</span>'
-    : st === "unavailable" ? '<span class="muted">Not needed for Wi-Fi names on this system. The travelling-tracker warning goes by a change of network instead.</span>'
+  $("#location-status").innerHTML = !st || st === "off" ? '<span class="muted">Off</span>'
+    : st === "unavailable" ? '<span class="muted">Location Services need macOS.</span>'
     : st === "allowed" ? `<span class="dot good"></span> Allowed <span class="muted small">${state.location.last_read ? `· position last checked ${esc(ago(state.location.last_read))}, only while an unknown tracker is near` : "· the position is only read while an unknown tracker is near"}</span>`
     : h ? `${esc(h.text)}${h.button ? ` <button class="btn small" data-action="${h.button.action}">${esc(h.button.label)}</button>` : ""}` : "";
 }
 
-// Older entries can span a sleep; those carry how long was really checked.
-const outageMs = (o) => o.checked_ms ?? (o.end || Date.now()) - o.start;
-function outageSpan(o) {
-  const day = (ts) => (new Date(ts).toDateString() === new Date().toDateString() ? "Today" : shortDate(ts));
-  const end = o.end ? `${day(o.end) === day(o.start) ? "" : `${day(o.end)} `}${hhmm(o.end)}` : "now";
-  return `${day(o.start)} ${hhmm(o.start)} – ${end}`;
-}
 const outageLabel = (o) => (o.kind === "router" ? "Router unreachable" : "Internet down");
-// Why an outage's length isn't simply its end minus its start.
-const outageGap = (o) => o.app_closed === "end" ? "NetWatch closed before it ended, so it may have lasted longer"
-  : o.app_closed === "part" ? "NetWatch was closed for part of it"
-  : o.checked_ms != null ? "this computer was mostly asleep" : "";
-// What an outage going on now means, for the Security page.
-function outageMeaning(o) {
-  if (o.kind === "router") return `Your router can't be reached from ${THIS_PC}. That's usually a Wi-Fi dropout or the router restarting.`;
-  if (o.kind === "unknown") return "NetWatch can't tell whether it's your home network or your provider, because your router doesn't answer its checks.";
-  return "Your router answers, so the problem is on its internet link or your provider's side.";
-}
-
-// Names can't be looked up although the internet itself answers. An outage
-// explains failed lookups on its own, so it goes first.
-const dnsDown = () => (state.outage ? null : state.dnsDown);
-const DNS_DOWN_WHY = "The internet itself answers, but website names can't be looked up, so sites and most apps won't load.";
-const DNS_DOWN_FIX = `Restart your router. If you use a VPN, DNS filter or ad blocker, check it. If that doesn't help, set ${THIS_PC}'s DNS to 1.1.1.1 or 9.9.9.9.`;
 
 // ------------------------------------------------------------------ sections
 
@@ -284,9 +226,9 @@ function renderNetTiles() {
   const inet = state.outage
     ? `<span class="dot bad"></span> ${esc(outageLabel(state.outage))}`
     : h ? esc(h.internet_ms != null ? fmtMs(h.internet_ms) : "No reply") : "—";
-  section("#net-tiles").innerHTML = `
+  $("#net-tiles").innerHTML = `
     <div class="tile"><div class="label">Internet latency</div>${tileIcon("latency", state.outage ? "red" : "violet")}<div class="value">${inet}</div>
-      <div class="sub">${state.outage ? `since ${hhmm(state.outage.start)}` : dnsDown() ? `<span class="dot bad"></span> DNS isn't working since ${hhmm(dnsDown())}` : loss == null ? "Checking…" : `${loss.toFixed(loss && loss < 1 ? 1 : 0)}% packet loss in the last hour`}</div></div>
+      <div class="sub">${state.outage ? `since ${hhmm(state.outage.start)}` : loss == null ? "Checking…" : `${loss.toFixed(loss && loss < 1 ? 1 : 0)}% packet loss in the last hour`}</div></div>
     <div class="tile"><div class="label">Router</div>${tileIcon("router")}<div class="value">${h ? esc(fmtMs(h.gateway_ms)) : "—"}</div>
       <div class="sub">${[up != null ? `Up ${fmtDuration(up)}` : state.router?.identity?.model ? esc(state.router.identity.model) : "Latency from this computer", state.mifi?.connected ? esc(state.mifi.generation) : null].filter(Boolean).join(" · ")}</div></div>
     <div class="tile"><div class="label">Wi-Fi signal</div>${tileIcon("wifi", q && q[1] !== "good" ? "amber" : "green")}<div class="value">${state.wifi?.current?.rssi != null ? `${state.wifi.current.rssi} dBm` : "—"}</div>
@@ -298,7 +240,7 @@ function renderNetTiles() {
 function renderHealthChart() {
   const el = $("#health-chart");
   const last = state.health[state.health.length - 1];
-  section("#health-legend").innerHTML = legend([
+  $("#health-legend").innerHTML = legend([
     { cls: "s1", label: "Router", value: last ? fmtMs(last.gateway_ms) : null },
     { cls: "s2", label: "Internet", value: last ? fmtMs(last.internet_ms) : null },
   ]);
@@ -329,7 +271,7 @@ function renderUsage() {
   const r = state.router;
   const el = $("#usage-chart");
   if (!r?.counters) {
-    section("#usage-summary").innerHTML = "";
+    $("#usage-summary").innerHTML = "";
     el.innerHTML = `<div class="empty">${!r?.checked ? "Asking your router for its data counters…" : r.upnp
       ? "Your router doesn't report data counters."
       : "Your router doesn't answer UPnP queries, so whole-network data usage isn't available. (Leaving UPnP off is the safer setting.)"}</div>`;
@@ -350,11 +292,11 @@ function renderUsage() {
     const level = pct >= 100 ? "bad" : pct >= 80 ? "warn" : "";
     meter = `<div class="meter ${level}" data-tip="${esc(`${pct.toFixed(1)}% of ${s.data_cap_gb} GB`)}"><i style="width:${Math.min(100, pct).toFixed(1)}%"></i></div>`;
   }
-  section("#usage-summary").innerHTML = `
+  $("#usage-summary").innerHTML = `
     <div class="stat"><span>Today</span><b>${fmtBytes(usageTotal(today))}</b></div>
     <div class="stat"><span>Yesterday</span><b>${fmtBytes(usageTotal(addDays(today, -1), today))}</b></div>
     <div class="stat grow"><span>${s?.data_cap_gb ? "This billing cycle" : "This month"}</span><b>${esc(cycleSummary())}</b>${meter}${fc ? forecastLine(fc) : ""}</div>
-    ${first ? `<div class="muted small" style="align-self:end">Tracking since ${esc(shortDate(first))}${s?.data_cap_gb ? "" : ' · <button class="btn link small" data-goto="settings" data-tab="data">Set a data allowance</button>'}</div>` : ""}`;
+    ${first ? `<div class="muted small" style="align-self:end">Tracking since ${esc(shortDate(first))}${s?.data_cap_gb ? "" : ' · <button class="btn link small" data-goto="settings">Set a data allowance</button>'}</div>` : ""}`;
 
   const series = [{ label: "Download", cls: "s1" }, { label: "Upload", cls: "s2" }];
   if (state.usageView === "hours") {
@@ -372,7 +314,7 @@ function renderUsage() {
     });
     columnChart(el, { cols, series, fmt: fmtBytes, every: 5, aria: "Data used per day over the last 30 days" });
   }
-  section("#usage-legend").innerHTML = legend(series);
+  $("#usage-legend").innerHTML = legend(series);
 }
 
 function renderLive() {
@@ -384,7 +326,7 @@ function renderLive() {
   $("#live-panel").hidden = false;
   const pts = state.wan.map((w) => ({ ts: w.ts, rx: w.rx_bps, tx: w.tx_bps }));
   const last = pts[pts.length - 1];
-  section("#live-legend").innerHTML = legend([
+  $("#live-legend").innerHTML = legend([
     { cls: "s1", label: "Download", value: fmtBits(last?.rx || 0) },
     { cls: "s2", label: "Upload", value: fmtBits(last?.tx || 0) },
   ]);
@@ -406,6 +348,7 @@ function renderLive() {
 function renderRouter() {
   const r = state.router;
   const n = state.net;
+  const h = state.health[state.health.length - 1];
   const fact = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : "");
   const id = r?.identity || {};
   const model = [id.manufacturer, id.model].filter(Boolean).join(" ");
@@ -415,20 +358,20 @@ function renderRouter() {
   let note = "";
   if (!r?.checked) note = '<p class="muted small">Looking for your router…</p>';
   else if (!r.upnp) note = `<p class="muted small">Your router doesn't answer UPnP queries, so its model, internet address and data usage aren't available. That's also the safer setting.</p>`;
-  section("#router-facts").innerHTML = `
-    ${fact("Model", model ? `${esc(model)}` : "")}
+  $("#router-facts").innerHTML = `
+    ${fact("Model", model ? `${esc(model)}${id.description ? ` <span class="muted small">· ${esc(id.description)}</span>` : ""}` : "")}
     ${fact("Address", n?.gateway_ip ? `<span class="mono">${esc(n.gateway_ip)}</span>${id.admin_url ? ` · <button class="btn link" data-url="${esc(id.admin_url)}">Open admin page</button>` : ""}` : "")}
     ${fact("Connection", st.connection ? `${esc(st.connection)}${up != null ? ` · up ${fmtDuration(up)}` : ""}` : "")}
-    ${fact("Internet address", st.external_ip ? `<span class="mono">${esc(st.external_ip)}</span>${st.cgnat ? ' <span class="chip" title="Your provider shares one public address between many customers, so devices here can\'t be reached directly from the internet.">Carrier-grade NAT</span>' : ""}` : "")}
-    ${fact("UPnP", r?.upnp ? '<span class="chip warn" title="Devices can open ports on the router without asking">On, worth a look</span>' : r?.checked ? "Off or not answering" : "")}
+    ${fact("Internet address", st.external_ip ? `<span class="mono">${esc(st.external_ip)}</span>${st.cgnat ? ' <span class="chip">Carrier-grade NAT</span><div class="muted small">Your provider shares one public address between many customers, so devices here can\'t be reached directly from the internet.</div>' : ""}` : "")}
+    ${fact("Latency", h?.gateway_ms != null ? fmtMs(h.gateway_ms) : "")}
+    ${fact("UPnP", r?.upnp ? '<span class="chip warn">On</span> <span class="muted small">Devices can open ports on the router without asking.</span>' : r?.checked ? "Off or not answering" : "")}
     ${fact("DNS servers", n?.dns_servers?.length ? `<span class="mono">${n.dns_servers.map(esc).join(", ")}</span>` : "")}
-    ${fact("Port forwards", r?.upnp && r.mappings ? (r.mappings.length ? `${r.mappings.length} <button class="btn link small" data-action="show-forwards">Show</button>` : "None") : "")}
     ${fact("DHCP lease", lease?.lease_s ? `${fmtDuration(lease.lease_s)}${lease.server ? ` from <span class="mono">${esc(lease.server)}</span>` : ""}${lease.domain ? ` · domain ${esc(lease.domain)}` : ""}` : "")}`;
-  section("#router-note").innerHTML = note;
+  $("#router-note").innerHTML = note;
 
   const maps = r?.mappings;
   const names = new Map(state.devices.map((d) => [d.ip, deviceName(d)]));
-  section("#forwards").innerHTML = !r?.upnp ? "" : maps == null
+  $("#forwards").innerHTML = !r?.upnp ? "" : maps == null
     ? '<p class="muted small">The router doesn\'t list its port forwards.</p>'
     : maps.length
       ? `<table class="table compact"><thead><tr><th>Port</th><th>Forwarded to</th><th>Description</th></tr></thead><tbody>${maps.map((m) => `<tr>
@@ -445,7 +388,7 @@ function renderInternet() {
   const fact = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : "");
   const lookupOff = state.settings?.public_ip_lookup === false;
   const asn = p?.org?.match(/^AS\d+/)?.[0];
-  section("#internet-facts").innerHTML = lookupOff
+  $("#internet-facts").innerHTML = lookupOff
     ? `<dt>Public IP</dt><dd class="muted">Lookup is turned off in Settings</dd>`
     : `
     ${fact("Public IP", p ? `<span class="mono">${esc(p.ip)}</span> <button class="btn link small" data-action="refresh-public">Refresh</button>` : state.publicError ? `<span class="muted">Couldn't look it up: ${esc(state.publicError)}</span>` : '<span class="muted">Looking up…</span>')}
@@ -459,18 +402,19 @@ function renderInternet() {
   const next = state.speedNext;
   const light = st?.speedtest_size === "light";
   const schedule = !st || st.speedtest_schedule === "off"
-    ? 'Scheduled tests are off. <button class="btn link small" data-goto="settings" data-tab="data">Schedule tests</button>'
+    ? 'Scheduled tests are off. <button class="btn link small" data-goto="settings">Schedule tests</button>'
     : next == null ? `Scheduled ${esc(st.speedtest_schedule)}`
       : next <= Date.now() ? "A scheduled test is due and will start once the connection is up."
         : `Next scheduled test ${esc(whenLabel(next))} · ${light ? "light, up to about 10 MB" : "full, up to about 38 MB"}`;
-  $("#speed-btn").disabled = !!sp.running;
-  $("#speed-btn").textContent = sp.running ? "Testing…" : "Run now";
-  section("#speed-box").innerHTML = `
-    ${sp.running ? `<p class="small">${esc(phase)}${sp.mbps != null ? ` <b>${sp.mbps.toFixed(1)} Mb/s</b>` : ""}</p>` : ""}
-    ${state.speedtests.length ? `<dl class="facts compact narrow">${[...state.speedtests].reverse().slice(0, 5).map((r) =>
-      `<dt title="${esc(fullTime(r.ts))}">${ago(r.ts)}</dt><dd title="Latency ${esc(fmtMs(r.latency_ms))}, used ${esc(fmtBytes(r.bytes_used))}"><b>${r.down_mbps}</b> down, <b>${r.up_mbps}</b> up</dd>`).join("")}</dl>
-      <p class="muted small">In Mb/s. ${schedule}</p>`
-      : `<p class="muted small">No tests yet. One uses up to about 38 MB, less on slow links, and runs against Cloudflare.</p><p class="muted small">${schedule}</p>`}`;
+  $("#speed-box").innerHTML = `
+    <div class="row">
+      <button class="btn ${sp.running ? "" : "primary"}" data-action="speed-test" ${sp.running ? "disabled" : ""}>${sp.running ? "Testing…" : "Run speed test"}</button>
+      <span class="muted small">${sp.running ? `${esc(phase)}${sp.mbps != null ? ` ${sp.mbps.toFixed(1)} Mb/s` : ""}` : "Uses up to about 38 MB of data, less on slow links. Runs against Cloudflare."}</span>
+    </div>
+    <div class="muted small" style="margin-top:8px">${schedule}</div>
+    ${state.speedtests.length ? `<table class="table compact" style="margin-top:10px"><thead><tr><th>When</th><th class="num">Download</th><th class="num">Upload</th><th class="num">Latency</th><th class="num">Data used</th></tr></thead><tbody>
+      ${[...state.speedtests].reverse().slice(0, 6).map((r) => speedRow(r, ago(r.ts))).join("")}
+      </tbody></table>` : ""}`;
 }
 
 function renderWifi() {
@@ -479,9 +423,9 @@ function renderWifi() {
   const fw = state.firewall;
   const n = state.net;
   if (!w) {
-    section("#wifi-facts").innerHTML = "";
-    section("#wifi-note").innerHTML = `<p class="muted small">${NO_WIFI}</p>`;
-    section("#nearby").innerHTML = "";
+    $("#wifi-facts").innerHTML = "";
+    $("#wifi-note").innerHTML = `<p class="muted small">${/Mac/.test(navigator.userAgent) ? "This computer isn't on Wi-Fi, or the first reading is still coming in." : "Wi-Fi details are available on macOS."}</p>`;
+    $("#nearby").innerHTML = "";
   } else {
     const c = w.current;
     const q = signalQuality(c.rssi);
@@ -491,8 +435,8 @@ function renderWifi() {
     const others = nearbyOthers(w);
     const neighbors = others.filter((x) => overlaps(x, c));
     const gen = wifiGeneration(c.phy);
-    section("#wifi-facts").innerHTML = `
-      ${fact("Network", c.ssid ? esc(c.ssid) : state.mifi?.ssid ? `${esc(state.mifi.ssid)} <span class="muted small">· from your hotspot</span>` : '<span class="muted">Hidden</span>' + (OS === "mac" ? ' <span class="muted small">· macOS shows it only to apps with Location access</span>' : ""))}
+    $("#wifi-facts").innerHTML = `
+      ${fact("Network", c.ssid ? esc(c.ssid) : state.mifi?.ssid ? `${esc(state.mifi.ssid)} <span class="muted small">· from your hotspot</span>` : '<span class="muted">Name hidden by macOS</span> <span class="muted small">· apps need Location access to see it</span>')}
       ${fact("Access point", c.bssid ? `<span class="mono">${esc(c.bssid)}</span>` : "")}
       ${fact("Signal", c.rssi != null ? `${c.rssi} dBm · ${q[0]}${snr != null ? ` <span class="muted small">· ${snr} dB above noise</span>` : ""}<div class="meter ${q[1] === "good" ? "" : q[1]}" style="margin-top:6px"><i style="width:${pct}%"></i></div>` : "")}
       ${fact("Channel", c.channel != null ? `${c.channel}${c.band ? ` · ${esc(c.band)}` : ""}${c.width ? ` · ${esc(c.width)} wide` : ""}` : "")}
@@ -502,36 +446,33 @@ function renderWifi() {
     const tips = [];
     if (c.band === "2.4 GHz" && (w.rate_mbps || 0) < 200) tips.push("You're connected on 2.4 GHz. If the router also offers 5 GHz, that band is usually much faster at short range.");
     if (neighbors.length >= 3) tips.push(`${neighbors.length} nearby networks share or overlap channel ${c.channel}. On 2.4 GHz, channels 1, 6 and 11 don't overlap each other; picking the least crowded one in the router's settings can help.`);
-    section("#wifi-note").innerHTML = tips.map((t) => `<p class="muted small">${esc(t)}</p>`).join("") + (c.ssid ? "" : locationNote());
+    $("#wifi-note").innerHTML = tips.map((t) => `<p class="muted small">${esc(t)}</p>`).join("") + (c.ssid ? "" : locationNote());
     const rows = [...others].sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999)).slice(0, 8);
-    section("#nearby").innerHTML = rows.length ? `<table class="table compact"><thead><tr><th>Nearby network</th><th>Channel</th><th class="num">Signal</th><th>Security</th></tr></thead><tbody>
+    $("#nearby").innerHTML = rows.length ? `<table class="table compact"><thead><tr><th>Nearby network</th><th>Channel</th><th class="num">Signal</th><th>Security</th></tr></thead><tbody>
       ${rows.map((x) => `<tr title="${esc(x.bssid || "")}"><td>${x.ssid ? esc(x.ssid) : '<span class="muted">Hidden name</span>'}${overlaps(x, c) ? ' <span class="chip">Overlaps yours</span>' : ""}</td>
         <td class="nowrap">${x.channel ?? "—"} <span class="muted small">${esc(x.band || "")}</span></td><td class="num">${x.rssi ?? "—"} dBm</td><td class="small">${esc(x.security || "—")}</td></tr>`).join("")}
       </tbody></table>` : "";
   }
-  section("#this-computer").innerHTML = `
+  $("#this-computer").innerHTML = `
     ${fact("Interface", n ? `${esc(n.interface)} · <span class="mono">${esc(n.ip)}/${n.prefix}</span>` : "")}
     ${fact("MAC address", n?.mac ? `<span class="mono">${esc(n.mac)}</span>${isRandomMac(n.mac) ? ' <span class="muted small">· private Wi-Fi address</span>' : ""}` : "")}
-    ${fact("Firewall", fw ? (fw.enabled ? `On${fw.block_all ? " · blocking all incoming connections" : ""}${fw.stealth ? " · stealth mode" : ""}` : `<span class="chip warn">Off</span> <span class="muted small">${FIREWALL_HOW}</span>`) : "")}`;
+    ${fact("Firewall", fw ? (fw.enabled ? `On${fw.block_all ? " · blocking all incoming connections" : ""}${fw.stealth ? " · stealth mode" : ""}` : '<span class="chip warn">Off</span> <span class="muted small">Turn it on in System Settings → Network → Firewall.</span>') : "")}`;
 }
 
 function renderOutages() {
-  const all = [...(state.outage ? [state.outage] : []), ...[...state.outages].reverse()];
-  const list = state.allOutages ? all : all.slice(0, 8);
+  const list = [...(state.outage ? [state.outage] : []), ...[...state.outages].reverse()].slice(0, 30);
   const firstSample = state.health[0]?.ts;
-  // Not an outage, but this is where people look when nothing loads.
-  const dns = dnsDown() ? `<div class="outage ongoing"><span class="dot bad"></span>
-          <div class="grow"><b>DNS isn't working</b> <span class="muted small">· ongoing</span>
-            <div class="muted small">${esc(DNS_DOWN_WHY)} ${esc(DNS_DOWN_FIX)}</div></div>
-          <span class="num">${fmtDuration((Date.now() - dnsDown()) / 1000)}</span></div>` : "";
-  section("#outage-list").innerHTML = dns + (list.length
-    ? list.map((o) => `<div class="outage ${o.end ? "" : "ongoing"}">
+  $("#outage-list").innerHTML = list.length
+    ? list.map((o) => {
+        const end = o.end ?? Date.now();
+        const sameDay = new Date(o.start).toDateString() === new Date().toDateString();
+        return `<div class="outage ${o.end ? "" : "ongoing"}">
           <span class="dot ${o.end ? "off" : "bad"}"></span>
-          <div class="grow"><b>${esc(outageLabel(o))}</b> <span class="muted small">${[o.end ? "" : "· ongoing", o.kind === "unknown" ? "· cause unknown" : ""].join(" ")}</span>
-            <div class="muted small">${esc(outageSpan(o))}${outageGap(o) ? ` · ${esc(outageGap(o))}` : ""}</div></div>
-          <span class="num"${o.checked_ms != null ? ' title="Only the time NetWatch was really checking"' : ""}>${fmtDuration(outageMs(o) / 1000)}</span></div>`).join("")
-      + (all.length > 8 ? `<button class="btn link small" data-action="toggle-outages">${state.allOutages ? "Show fewer" : `Show all ${all.length}`}</button>` : "")
-    : `<div class="empty">No outages recorded${firstSample ? ` since ${hhmm(firstSample)}` : ""}. Checks run every 10 seconds; three misses in a row count as an outage.</div>`);
+          <div class="grow"><b>${esc(outageLabel(o))}</b> <span class="muted small">${o.end ? "" : "· ongoing"}</span>
+            <div class="muted small">${sameDay ? "Today" : esc(shortDate(o.start))} ${hhmm(o.start)}–${o.end ? hhmm(o.end) : "now"}</div></div>
+          <span class="num">${fmtDuration((end - o.start) / 1000)}</span></div>`;
+      }).join("")
+    : `<div class="empty">No outages recorded${firstSample ? ` since ${hhmm(firstSample)}` : ""}. Checks run every 10 seconds; three misses in a row count as an outage.</div>`;
 }
 
 // Share of today spent on each generation, from the change log.
@@ -562,14 +503,14 @@ function renderMobile() {
   const share = linkShareToday();
   const total = Object.values(share || {}).reduce((a, b) => a + b, 0) || 1;
   const pct4 = Math.round((((share?.["4G"] || 0) + (share?.["4G+"] || 0)) / total) * 100);
-  section("#mobile-now").innerHTML = `
+  $("#mobile-now").innerHTML = `
     <div class="stat"><span>Network</span><b>${m.connected ? `<span class="dot ${good ? "good" : "warn"}"></span> ${esc(m.generation)}` : `<span class="dot bad"></span> ${esc(m.connect_label)}`}</b><span class="muted small">${esc(m.technology)}</span></div>
     <div class="stat"><span>SIM</span><b>${esc(m.sim_label)}</b></div>
     <div class="stat"><span>Devices on hotspot</span><b>${m.clients ?? "—"}</b></div>
     <div class="stat"><span>On 4G today</span><b>${pct4}%</b></div>
     <div class="stat grow"><span>Hotspot</span><b>${esc(m.model || "TP-Link")}</b><span class="muted small">${m.ssid ? `Wi-Fi "${esc(m.ssid)}"` : ""}</span></div>`;
   const recent = [...state.linkLog].reverse().slice(0, 8);
-  section("#mobile-log").innerHTML = recent.length
+  $("#mobile-log").innerHTML = recent.length
     ? recent.map((c) => {
         const down = (["No service", "2G", "3G", "4G", "4G+"].indexOf(c.to)) < (["No service", "2G", "3G", "4G", "4G+"].indexOf(c.from));
         return `<div class="outage"><span class="dot ${down ? "warn" : "good"}"></span><div class="grow">${esc(c.from)} → <b>${esc(c.to)}</b></div><span class="muted small">${new Date(c.ts).toDateString() === new Date().toDateString() ? "" : esc(shortDate(c.ts)) + " "}${hhmm(c.ts)}</span></div>`;
@@ -581,10 +522,16 @@ function renderNetwork() {
   renderNetTiles();
   renderMobile();
   renderHealthChart();
+  renderUsage();
+  renderLive();
   renderRouter();
   renderInternet();
   renderWifi();
   renderOutages();
+  renderTrace();
+  renderDnsCheck();
+  renderWatch();
+  renderLeak();
 }
 
 // ------------------------------------------------------------------ tools
@@ -594,7 +541,7 @@ function renderTrace() {
   const hops = t.hops || [];
   let prev = 0;
   const max = Math.max(1, ...hops.map((h) => h.rtt_ms || 0));
-  section("#trace-result").innerHTML = t.running
+  $("#trace-result").innerHTML = t.running
     ? `<p class="muted small">Tracing the route to ${esc(t.target)}… this takes up to 20 seconds.</p>`
     : t.error
       ? `<p class="muted small">${esc(t.error)}</p>`
@@ -617,7 +564,7 @@ function renderDnsCheck() {
   const d = state.dnsCheck;
   const rows = d.results || [];
   const fastest = rows.filter((r) => r.cached_ms != null).sort((a, b) => a.cached_ms - b.cached_ms)[0];
-  section("#dns-check-result").innerHTML = d.running
+  $("#dns-check-result").innerHTML = d.running
     ? '<p class="muted small">Asking each server a few questions…</p>'
     : d.error
       ? `<p class="muted small">${esc(d.error)}</p>`
@@ -653,7 +600,7 @@ function sparkline(samples) {
 function renderWatch() {
   const rows = state.watch || [];
   const configured = state.settings?.watch_hosts || [];
-  section("#watch-list").innerHTML = configured.length
+  $("#watch-list").innerHTML = configured.length
     ? configured.map((t) => {
         const w = rows.find((r) => r.target === t) || { target: t, samples: [] };
         const ok = w.samples.filter(([, v]) => v != null).length;

@@ -85,14 +85,13 @@ function isSuspectTracker(d) {
   return d.tracker === "Apple Find My" || d.tracker === "Google Find My Device" ? d.separated : true;
 }
 
-// The tracker banner's line about the "travelling with you" check, which needs Location on a Mac.
+// The tracker banner's line about the "travelling with you" check, which needs Location.
 function trackerTravelNote() {
   const st = state.location?.status;
-  if (OS !== "mac") return ` It also warns you if one is still near after ${THIS_PC} has moved to another network.`;
   if (!st || st === "unavailable") return "";
-  if (st === "allowed") return ` It also warns you if one is still near after ${THIS_PC} has moved 1 km or more.`;
+  if (st === "allowed") return " It also warns you if one is still near after this Mac has moved 1 km or more.";
   if (st === "off") return ' To also be warned if one travels with you, <button class="btn link" data-action="allow-location">allow location</button>.';
-  return ' The travel warning needs <button class="btn link" data-goto="settings" data-tab="monitoring">Location permission</button>.';
+  return ' The travel warning needs <button class="btn link" data-goto="settings">Location permission</button>.';
 }
 
 function signalBars(rssi) {
@@ -123,7 +122,7 @@ function btIngest(bt) {
 
 // ------------------------------------------------------------------ proximity map
 
-// One half-ring per band around this computer at the bottom centre. A single
+// One half-ring per band around "This Mac" at the bottom centre. A single
 // radio can't tell direction, so dots are only placed by band, grouped by
 // type and spread evenly along it. Drawn in a fixed 720-wide space that
 // scales with the page.
@@ -314,9 +313,9 @@ function mapSkeleton() {
       <text class="band-range" x="${x}" y="${MAP.base + 27}" text-anchor="middle">${BANDS[k].range}</text>`;
   }
   s += `<circle class="mac" cx="${MAP.cx}" cy="${MAP.base}" r="7"/>
-    <text class="band-name strong" x="${MAP.cx}" y="${MAP.base + 22}" text-anchor="middle">This ${OS === "mac" ? "Mac" : "computer"}</text>
+    <text class="band-name strong" x="${MAP.cx}" y="${MAP.base + 22}" text-anchor="middle">This Mac</text>
     <g id="bt-marks"></g><g id="bt-more"></g>`;
-  return `<svg viewBox="0 0 ${MAP.w} ${MAP.h}" role="group" aria-label="Nearby Wi-Fi networks and Bluetooth devices by estimated distance from ${THIS_PC}">${s}</svg>`;
+  return `<svg viewBox="0 0 ${MAP.w} ${MAP.h}" role="img" aria-label="Nearby Wi-Fi networks and Bluetooth devices by estimated distance from this Mac">${s}</svg>`;
 }
 
 const markEls = new Map(); // id → <g>, kept between renders so dots glide
@@ -347,10 +346,7 @@ function createMark(it, x, y) {
 function renderBtMap() {
   const el = $("#bt-map");
   if (!el.firstChild) el.innerHTML = mapSkeleton();
-  document.querySelectorAll("#bt-map-filter [data-mf]").forEach((b) => {
-    b.classList.toggle("on", b.dataset.mf === state.btMapFilter);
-    b.setAttribute("aria-pressed", b.dataset.mf === state.btMapFilter);
-  });
+  document.querySelectorAll("#bt-map-filter [data-mf]").forEach((b) => b.classList.toggle("on", b.dataset.mf === state.btMapFilter));
   const items = mapItems();
   const shown = items.filter(MAP_FILTERS[state.btMapFilter] || MAP_FILTERS.all);
   const { pos, more } = layoutMap(shown);
@@ -413,7 +409,7 @@ function renderBtMap() {
   }
   const n = (shape) => items.filter((i) => i.shape === shape).length;
   const key = (shape, label, count) => `<span class="key"><svg viewBox="-9 -9 18 18" class="lk ${shape}"><path d="${SHAPES[shape]}"/></svg>${label} <b>${count}</b></span>`;
-  section("#bt-map-legend").innerHTML = [
+  $("#bt-map-legend").innerHTML = [
     key("mine", "Yours", n("mine")),
     n("tracker") ? key("tracker", "Unknown tracker", n("tracker")) : "",
     key("ble", "Bluetooth", n("ble")),
@@ -463,32 +459,17 @@ function todayBar(sessions) {
     <div class="pres-row axis"><span></span><div class="pres-axis"><b>0:00</b><b>6:00</b><b>12:00</b><b>18:00</b><b>24:00</b></div></div></div>`;
 }
 
-const sameName = (a, b) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
-
-// Your devices, each once: paired ones, and nearby ones marked as yours. The
-// signal, firmware and today's timeline are in the details panel.
-function renderYours() {
-  const paired = state.bt?.info?.paired || [];
-  const rows = paired.map((p) => ({ key: p.key, kind: "paired", name: p.name, p, e: presenceFor(p.key) }));
-  // A device can be paired and marked as yours too, under a changing address.
-  const listed = (key, name) => rows.some((r) => r.key === key || (r.p && sameName(r.name, name)));
-  for (const e of state.bt?.presence || []) if (!listed(e.key, e.name)) rows.push({ key: e.key, kind: e.kind, name: e.name, e });
-  // Just marked as yours, with nothing recorded yet.
-  for (const d of state.bt?.nearby || []) if (d.mine && !d.paired && !listed(d.id, bleLabel(d))) rows.push({ key: d.id, kind: "ble", name: bleLabel(d) });
-  for (const r of rows) {
-    r.ms = nearbyMsToday(r.e?.sessions);
-    r.here = r.p ? r.p.connected : r.e ? isHere(r.e) : true;
-    r.last = r.p?.last_connected || r.e?.last_present;
-  }
-  rows.sort((a, b) => b.here - a.here || a.name.localeCompare(b.name));
-  section("#bt-yours").innerHTML = rows.length
-    ? rows.map(({ key, kind, name, p, e, ms, here, last }) => `<button class="today-row" data-btopen="${esc(key)}" data-btkind="${kind}">
+// "Your devices nearby today": paired devices and devices marked as yours.
+function renderToday() {
+  const list = (state.bt?.presence || []).map((e) => ({ e, ms: nearbyMsToday(e.sessions), here: isHere(e) }));
+  list.sort((a, b) => b.here - a.here || b.ms - a.ms || a.e.name.localeCompare(b.e.name));
+  $("#bt-today").innerHTML = list.length
+    ? list.map(({ e, ms, here }) => `<button class="today-row" data-btopen="${esc(e.key)}" data-btkind="${e.kind}">
         <span class="dot ${here ? "good" : "off"}"></span>
-        <span class="grow"><b class="truncate">${esc(name || "Device")}</b><span class="muted small">${esc(p ? [p.kind, p.vendor].filter(Boolean).join(" · ") || "Paired" : kind === "paired" ? "Paired" : "Marked as yours")}</span>
-          ${p?.battery.length ? `<span class="chips">${p.battery.map(([label, pct]) => `<span class="chip ${battTone(pct)}" title="${esc(label)} battery${pct <= 15 ? ": low" : ""}">${esc(label)} ${pct}%</span>`).join("")}</span>` : ""}</span>
-        <span class="today-time">${e ? `<b>${esc(fmtNear(ms, seenToday(e.sessions)))}</b>` : ""}<span class="muted small">${here ? (p ? "connected" : "here now") : last ? `last ${p ? "connected" : "seen"} ${esc(ago(last))}` : p ? "not connected" : "not seen yet"}</span></span>
+        <span class="grow"><b class="truncate">${esc(e.name || "Device")}</b><span class="muted small">${e.kind === "paired" ? "Paired" : "Marked as yours"}</span></span>
+        <span class="today-time"><b>${esc(fmtNear(ms, seenToday(e.sessions)))}</b><span class="muted small">${here ? "here now" : e.last_present ? `last seen ${esc(ago(e.last_present))}` : "not seen yet"}</span></span>
       </button>`).join("")
-    : `<div class="empty">${state.bt?.info?.controller?.powered === false ? "Turn Bluetooth on to see your paired devices." : state.bt?.info ? "No paired devices. Open a nearby device and turn on “This is mine” to keep it here." : "Reading paired devices…"}</div>`;
+    : '<div class="empty">Nothing recorded yet. Paired devices are recorded while they are connected. Open a nearby device and turn on “This is mine” to record when it is around.</div>';
 }
 
 // ------------------------------------------------------------------ details panel
@@ -497,15 +478,14 @@ function openBtDrawer(target) {
   state.btDrawer = target;
   state.btDrawerSig = "";
   closeDrawer();
-  section("#bt-drawer-body").innerHTML = "";
+  $("#bt-drawer").hidden = false;
   renderBtDrawer();
-  showPanel($("#bt-drawer"));
 }
 
 function closeBtDrawer() {
   if (!state.btDrawer) return;
   state.btDrawer = null;
-  hidePanel($("#bt-drawer"));
+  $("#bt-drawer").hidden = true;
 }
 
 const fact = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : "");
@@ -561,7 +541,6 @@ function bleDrawer(id) {
 function pairedDrawer(key) {
   const p = (state.bt?.info?.paired || []).find((x) => x.key === key);
   const entry = presenceFor(key);
-  const heard = (state.bt?.nearby || []).find((d) => d.paired === key || (d.mine && sameName(d.name, p?.name)));
   if (!p) return { title: entry?.name || "Device", html: '<p class="muted" style="margin:0">This device is no longer paired with this computer.</p>' };
   const facts = [
     fact("Type", esc(p.kind || "Bluetooth device")),
@@ -571,7 +550,7 @@ function pairedDrawer(key) {
     fact("Signal", p.rssi != null ? `${p.rssi} dBm` : ""),
     fact("Battery", p.battery.length ? `<div class="chips">${p.battery.map(([label, pct]) => `<span class="chip ${battTone(pct)}">${esc(label)} ${pct}%</span>`).join("")}</div>` : ""),
   ].join("");
-  return { title: p.name, html: `<div><dl class="facts">${facts}</dl></div>${presenceSection(entry, "NetWatch records when a paired device is connected. Nothing recorded yet.")}${heard ? `<div><button class="btn" data-locate="${esc(heard.id)}">Locate</button></div>` : ""}` };
+  return { title: p.name, html: `<div><dl class="facts">${facts}</dl></div>${presenceSection(entry, "NetWatch records when a paired device is connected. Nothing recorded yet.")}` };
 }
 
 const battTone = (pct) => (pct <= 15 ? "bad" : pct <= 30 ? "warn" : "");
@@ -585,7 +564,10 @@ function renderBtDrawer() {
   if (sig === state.btDrawerSig) return;
   state.btDrawerSig = sig;
   $("#bt-drawer-title").textContent = r.title;
-  section("#bt-drawer-body").innerHTML = r.html;
+  const body = $("#bt-drawer-body");
+  const top = body.scrollTop;
+  body.innerHTML = r.html;
+  body.scrollTop = top;
   const chart = $("#bt-spark");
   if (chart) {
     const now = Date.now();
@@ -620,6 +602,12 @@ document.addEventListener("click", (e) => {
     openBtDrawer({ type: open.dataset.btkind === "paired" ? "paired" : "ble", id: open.dataset.btopen });
   }
 });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const t = e.target;
+  if (t.matches?.(".bt-mark[data-ble]")) { e.preventDefault(); openBtDrawer({ type: "ble", id: t.dataset.id }); }
+  else if (t.matches?.(".bt-more")) { e.preventDefault(); state.bleBand = +t.dataset.btmore; render(); }
+});
 
 function renderBtStatus() {
   const bt = state.bt || {};
@@ -633,29 +621,40 @@ function renderBtStatus() {
     msg = `<span class="dot good"></span> Listening · ${count} device${count === 1 ? "" : "s"} heard in the last 30 minutes`;
     action = '<button class="btn" data-action="ble-off">Stop listening</button>';
   } else if (st === "starting") {
-    msg = '<span class="dot warn"></span> Starting…' + (OS === "mac" ? " macOS may ask for Bluetooth permission." : "");
+    msg = '<span class="dot warn"></span> Starting… macOS may ask for Bluetooth permission.';
     action = '<button class="btn" data-action="ble-off">Cancel</button>';
   } else if (btOff) {
-    msg = `<span class="dot off"></span> Bluetooth is turned off on this computer. Turn it on in ${BLUETOOTH_WHERE}.${st === "off" ? "" : " NetWatch starts listening once it's on."}`;
+    msg = '<span class="dot off"></span> Bluetooth is turned off on this computer. Turn it on in Control Center or System Settings → Bluetooth.';
     action = st === "off" ? '<button class="btn primary" data-action="ble-on">Start listening</button>' : '<button class="btn" data-action="ble-off">Stop listening</button>';
   } else if (st === "off") {
     msg = "Listen for the Bluetooth signals nearby devices broadcast. NetWatch only listens. It never connects to, pairs with or sends anything to them.";
     action = '<button class="btn primary" data-action="ble-on">Start listening</button>';
   } else {
-    msg = `<span class="dot bad"></span> ${esc(st)} <span class="muted small">NetWatch keeps trying.</span>`;
-    action = '<button class="btn" data-action="ble-on">Try again</button> <button class="btn" data-action="ble-off">Stop listening</button>';
+    msg = `<span class="dot bad"></span> ${esc(st)}`;
+    action = '<button class="btn" data-action="ble-on">Try again</button>';
   }
-  section("#bt-status").innerHTML = `<div class="grow">${msg}</div>${action}`;
+  $("#bt-status").innerHTML = `<div class="grow">${msg}</div>${action}`;
   $("#bt-controller").textContent = ctrl
     ? [ctrl.powered ? "Bluetooth on" : "Bluetooth off", ctrl.chipset?.replace(/_/g, " "), ctrl.discoverable ? "discoverable" : null].filter(Boolean).join(" · ")
-    : "";
+    : /Mac/.test(navigator.userAgent) ? "" : "Paired devices are listed on macOS.";
+}
+
+function renderPaired() {
+  const list = [...(state.bt?.info?.paired || [])].sort((a, b) => b.connected - a.connected || a.name.localeCompare(b.name));
+  const powered = state.bt?.info?.controller?.powered;
+  $("#paired").innerHTML = list.length
+    ? list.map((p) => `<div class="paired click" data-btopen="${esc(p.key)}" data-btkind="paired">
+        <span class="dot ${p.connected ? "good" : "off"}" title="${p.connected ? "Connected" : "Not connected"}"></span>
+        <div class="grow"><div><b>${esc(p.name)}</b> <span class="muted small">${esc([p.kind, p.vendor].filter(Boolean).join(" · "))}</span></div>
+          <div class="muted small">${p.connected ? "Connected" : `Not connected${p.last_connected ? ` · last connected ${esc(ago(p.last_connected))}` : ""}`}${p.rssi != null ? ` · ${p.rssi} dBm` : ""}${p.firmware ? ` · firmware ${esc(p.firmware)}` : ""}</div></div>
+        <div class="chips">${p.battery.map(([label, pct]) => `<span class="chip ${battTone(pct)}" title="${esc(label)} battery${pct <= 15 ? ": low" : ""}">${esc(label)} ${pct}%</span>`).join("")}</div>
+      </div>`).join("")
+    : `<div class="empty">${powered === false ? "Turn Bluetooth on to see your paired devices." : state.bt?.info ? "No paired devices." : "Reading paired devices…"}</div>`;
 }
 
 function renderNearby() {
   const f = state.bleFilter;
-  const everything = state.bt?.nearby || [];
-  // Yours are listed above, except when a band of the map was opened.
-  const all = state.bleBand != null ? everything : everything.filter((d) => !d.mine && !d.paired);
+  const all = state.bt?.nearby || [];
   const counts = new Map();
   for (const d of all) {
     const k = d.category || "other";
@@ -664,7 +663,7 @@ function renderNearby() {
   const cat = state.bleCategory;
   const band = state.bleBand;
   const bandOf = (d) => d.band ?? (d.distance_m != null ? plainBand(d.distance_m) : -1);
-  section("#ble-categories").innerHTML = (band != null
+  $("#ble-categories").innerHTML = (band != null
     ? `<button class="cat-chip on" data-bandclear title="Show every distance">${esc(BANDS[band].name)} only <b>✕</b></button>`
     : "") + (all.length
     ? [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) =>
@@ -678,17 +677,17 @@ function renderNearby() {
     .slice(0, 150);
   const suspects = all.filter(isSuspectTracker);
   $("#tracker-banner").hidden = !suspects.length;
-  section("#tracker-banner").innerHTML = suspects.length
+  $("#tracker-banner").innerHTML = suspects.length
     ? `<div class="grow"><b>${suspects.length} unknown tracker${suspects.length > 1 ? "s" : ""} nearby.</b> ${esc(suspects.map((d) => d.tracker).join(", "))}. If one stays with you for 15 minutes, NetWatch alerts you.${trackerTravelNote()} Mark trackers you own as yours.</div>`
     : "";
-  section("#nearby-table tbody").innerHTML = list.map((d) => `<tr class="click" data-btopen="${esc(d.id)}">
+  $("#nearby-table tbody").innerHTML = list.map((d) => `<tr class="click" data-btopen="${esc(d.id)}">
       <td><div class="name-cell"><span class="kind" title="${esc(d.kind || "Bluetooth device")}">${btIcon(d.category)}</span>
         <div style="min-width:0"><div class="truncate"><b>${esc(bleLabel(d))}</b>${isSuspectTracker(d) ? ' <span class="chip warn">Unknown tracker</span>' : d.tracker && d.mine ? ' <span class="chip">Yours</span>' : ""}</div>
         <div class="muted small truncate">${esc(bleDetail(d) || "Advertising, no details")}</div></div></div></td>
       <td class="nowrap">${signalBars(d.rssi)} <span class="small">${d.rssi ?? "—"} dBm</span></td>
       <td class="num">${fmtDist(d.distance_m)}</td>
       <td title="${esc(fullTime(d.first_seen))}">${esc(ago(d.first_seen))}</td>
-      <td class="nowrap"><button class="btn small" data-locate="${esc(d.id)}" aria-label="Locate ${esc(bleLabel(d))}">Locate</button>${d.tracker ? ` <button class="btn small" data-mine="${esc(d.id)}" data-on="${d.mine ? "0" : "1"}">${d.mine ? "Not mine" : "Mine"}</button>` : ""}</td>
+      <td class="nowrap"><button class="btn small" data-locate="${esc(d.id)}">Locate</button>${d.tracker ? ` <button class="btn small" data-mine="${esc(d.id)}" data-on="${d.mine ? "0" : "1"}">${d.mine ? "Not mine" : "Mine"}</button>` : ""}</td>
     </tr>`).join("");
   const empty = $("#nearby-empty");
   empty.hidden = list.length > 0;
@@ -701,8 +700,9 @@ function renderBluetooth() {
   renderSpam();
   renderBtStatus();
   renderBtMap();
-  renderYours();
+  renderToday();
   renderNearby();
+  renderPaired();
   renderBtDrawer();
 }
 
@@ -714,7 +714,7 @@ let audioCtx = null;
 function openLocate(id) {
   const d = (state.bt?.nearby || []).find((x) => x.id === id);
   state.locate = { id, samples: d?.rssi != null ? [{ ts: Date.now(), rssi: d.rssi }] : [], ema: d?.rssi ?? null, history: [], beep: false };
-  showPanel($("#locate"));
+  $("#locate").hidden = false;
   invoke("set_ble_locate", { id });
   renderLocate();
 }
@@ -722,7 +722,7 @@ function openLocate(id) {
 function closeLocate() {
   if (!state.locate) return;
   state.locate = null;
-  hidePanel($("#locate"));
+  $("#locate").hidden = true;
   clearTimeout(beepTimer);
   invoke("set_ble_locate", { id: null });
 }
@@ -759,7 +759,7 @@ function renderLocate() {
   const pct = ema == null ? 0 : Math.max(2, Math.min(100, ((ema + 100) / 65) * 100));
   const [trend, tone] = locateTrend();
   const dist = ema == null ? null : bluetoothDistance(ema, d?.tx_power);
-  section("#locate-body").innerHTML = `
+  $("#locate-body").innerHTML = `
     <div class="loc-big">${ema == null ? "—" : Math.round(ema)}<span> dBm</span></div>
     <div class="loc-sub">${ema == null ? "Waiting for a signal…" : `${fmtDist(dist)} away (rough)`}</div>
     <div class="loc-trend ${tone}">${esc(trend)}</div>
@@ -824,6 +824,6 @@ function renderSpam() {
   const recent = s && Date.now() - s.ts < 15 * 60_000;
   el.hidden = !recent;
   if (recent) {
-    section(el).innerHTML = `<div class="grow"><b>Bluetooth pop-up spam detected at ${hhmm(s.ts)}.</b> ${s.devices} fake "${esc(s.kind)}" devices appeared within 10 seconds. Someone nearby is running a spam tool. It can't pair with your devices; just decline any unexpected pairing prompts.</div>`;
+    el.innerHTML = `<div class="grow"><b>Bluetooth pop-up spam detected at ${hhmm(s.ts)}.</b> ${s.devices} fake "${esc(s.kind)}" devices appeared within 10 seconds. Someone nearby is running a spam tool. It can't pair with your devices; just decline any unexpected pairing prompts.</div>`;
   }
 }

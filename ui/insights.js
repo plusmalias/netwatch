@@ -25,7 +25,7 @@ function wifiChart(el, nets, band, mine) {
   const y = (dbm) => pad.t + (1 - (Math.max(-100, Math.min(-20, dbm)) + 100) / 80) * (H - pad.t - pad.b);
   const list = nets.filter((n) => n.band === band && n.channel != null && n.rssi != null);
   if (!list.length) {
-    el.innerHTML = `<div class="empty">No ${band} networks in range${band === "5 GHz" ? ` (or ${THIS_PC}'s last scan didn't include 5 GHz)` : ""}.</div>`;
+    el.innerHTML = `<div class="empty">No ${band} networks in range${band === "5 GHz" ? " (or this Mac's last scan didn't include 5 GHz)" : ""}.</div>`;
     return;
   }
   let grid = "";
@@ -53,10 +53,10 @@ function wifiChart(el, nets, band, mine) {
 function renderWifiAnalyzer() {
   const w = state.wifi;
   if (!w) {
-    section("#wifi-tiles").innerHTML = "";
-    $("#wifi24-chart").innerHTML = `<div class="empty">${NO_WIFI}</div>`;
+    $("#wifi-tiles").innerHTML = "";
+    $("#wifi24-chart").innerHTML = `<div class="empty">${/Mac/.test(navigator.userAgent) ? "Waiting for this Mac's Wi-Fi details (they refresh every minute)…" : "The Wi-Fi analyzer needs macOS."}</div>`;
     $("#wifi5-chart").innerHTML = "";
-    section("#wifi-advice").innerHTML = "";
+    $("#wifi-advice").innerHTML = "";
     return;
   }
   const c = w.current;
@@ -67,14 +67,14 @@ function renderWifiAnalyzer() {
   const best = scores.reduce((a, b) => (b.score < a.score ? b : a));
   const myScore = c.band === "2.4 GHz" && c.channel ? channelScore(c.channel, others) : null;
   const overlapping = others.filter((x) => overlaps(x, c)).length;
-  section("#wifi-tiles").innerHTML = `
+  $("#wifi-tiles").innerHTML = `
     <div class="tile"><div class="label">Your channel</div>${tileIcon("wifi")}<div class="value">${c.channel ?? "—"}</div><div class="sub">${esc([c.band, c.width].filter(Boolean).join(" · "))}</div></div>
     <div class="tile"><div class="label">Networks nearby</div>${tileIcon("router", "violet")}<div class="value">${others.length}</div><div class="sub">${overlapping} overlap your channel</div></div>
     <div class="tile"><div class="label">Best 2.4 GHz channel</div>${tileIcon("latency", "green")}<div class="value">${best.ch}</div><div class="sub">${c.band === "2.4 GHz" && c.channel === best.ch ? "You're already on it" : "Least crowded of 1, 6 and 11"}</div></div>
     <div class="tile"><div class="label">Signal</div>${tileIcon("wifi", signalQuality(c.rssi)?.[1] === "good" ? "green" : "amber")}<div class="value">${c.rssi ?? "—"}<span class="unit"> dBm</span></div><div class="sub">${signalQuality(c.rssi)?.[0] || ""}${c.noise != null && c.rssi != null ? ` · ${c.rssi - c.noise} dB above noise` : ""}</div></div>`;
   wifiChart($("#wifi24-chart"), nets, "2.4 GHz", mine);
   wifiChart($("#wifi5-chart"), nets, "5 GHz", mine);
-  section("#wifi24-legend").innerHTML = '<span class="key"><i class="rk mine"></i>Your network</span><span class="key"><i class="rk other"></i>Others</span>';
+  $("#wifi24-legend").innerHTML = '<span class="key"><i class="rk mine"></i>Your network</span><span class="key"><i class="rk other"></i>Others</span>';
   const tips = [];
   if (c.band === "2.4 GHz") {
     if (c.channel === best.ch || (myScore != null && myScore <= best.score * 1.1)) {
@@ -87,9 +87,9 @@ function renderWifiAnalyzer() {
   } else {
     tips.push("You're on 5 GHz, which has many more non-overlapping channels than 2.4 GHz.");
   }
-  section("#wifi-advice").innerHTML = `<div class="panel-head"><h2>Recommendation</h2></div>${tips.map((t) => `<p>${esc(t)}</p>`).join("")}
-    <p class="muted small">Based on ${THIS_PC}'s last Wi-Fi scan (refreshed every minute).${c.ssid || others.some((x) => x.ssid) || OS !== "mac" ? "" : " macOS hides network names unless NetWatch has Location access."}</p>
-    ${c.ssid || others.some((x) => x.ssid) || OS !== "mac" ? "" : locationNote()}`;
+  $("#wifi-advice").innerHTML = `<div class="panel-head"><h2>Recommendation</h2></div>${tips.map((t) => `<p>${esc(t)}</p>`).join("")}
+    <p class="muted small">Based on this Mac's last Wi-Fi scan (refreshed every minute).${c.ssid || others.some((x) => x.ssid) ? "" : " macOS hides network names unless NetWatch has Location access."}</p>
+    ${c.ssid || others.some((x) => x.ssid) ? "" : locationNote()}`;
 }
 
 // ------------------------------------------------------------------ history
@@ -125,10 +125,10 @@ function renderHistory() {
   const lat = real.filter((p) => p.inet_ms != null);
   const avgLat = lat.length ? lat.reduce((a, p) => a + p.inet_ms, 0) / lat.length : null;
   const outs = state.outages.filter((o) => o.start >= now - span);
-  const downMs = outs.reduce((a, o) => a + outageMs(o), 0);
+  const downMs = outs.reduce((a, o) => a + ((o.end || now) - o.start), 0);
   const bytes = real.reduce((a, p) => a + p.rx + p.tx, 0);
   const label = { "24h": "24 hours", "7d": "7 days", "30d": "30 days" }[state.histRange];
-  section("#hist-tiles").innerHTML = `
+  $("#hist-tiles").innerHTML = `
     <div class="tile"><div class="label">Uptime</div>${tileIcon("latency", uptime != null && uptime < 99 ? "amber" : "green")}<div class="value">${uptime != null ? `${uptime.toFixed(uptime >= 99.95 ? 0 : 2)}%` : "—"}</div><div class="sub">internet reachable, last ${label}</div></div>
     <div class="tile"><div class="label">Average latency</div>${tileIcon("latency", "violet")}<div class="value">${avgLat != null ? fmtMs(avgLat) : "—"}</div><div class="sub">to 1.1.1.1 / 8.8.8.8</div></div>
     <div class="tile"><div class="label">Outages</div>${tileIcon("alerts", outs.length ? "red" : "green")}<div class="value">${outs.length}</div><div class="sub">${outs.length ? `${fmtDuration(downMs / 1000)} offline in total` : "none recorded"}</div></div>
@@ -138,7 +138,7 @@ function renderHistory() {
   const ticksFor = (n) => timeTicks(now, span, n, (ms) => state.histRange === "24h" ? `-${Math.round(ms / 3_600_000)}h` : `-${Math.round(ms / 86_400_000)}d`);
   const bands = state.outages.map((o) => ({ start: o.start, end: o.end, label: o.kind === "router" ? "Router unreachable" : "Internet down" }));
   const empty = real.length < 2 ? "Collecting history… points appear every 5 minutes." : null;
-  section("#hist-lat-legend").innerHTML = legend([{ cls: "s1", label: "Internet (average)" }, { cls: "s2", label: "Router" }]);
+  $("#hist-lat-legend").innerHTML = legend([{ cls: "s1", label: "Internet (average)" }, { cls: "s2", label: "Router" }]);
   lineChart($("#hist-lat-chart"), {
     points: pts, series: [{ key: "inet", label: "Internet", cls: "s1" }, { key: "gw", label: "Router", cls: "s2" }],
     span, now, fmt: (v) => `${Math.round(v)} ms`, minTop: 50, ticks: ticksFor(6), bands, emptyMsg: empty,
@@ -149,7 +149,7 @@ function renderHistory() {
     span, now, fmt: (v) => `${Math.round(v)}%`, minTop: 5, ticks: ticksFor(6), bands, emptyMsg: empty,
     aria: "Packet loss over time",
   });
-  section("#hist-tp-legend").innerHTML = legend([{ cls: "s1", label: "Download" }, { cls: "s2", label: "Upload" }]);
+  $("#hist-tp-legend").innerHTML = legend([{ cls: "s1", label: "Download" }, { cls: "s2", label: "Upload" }]);
   lineChart($("#hist-tp-chart"), {
     points: pts, series: [{ key: "rx", label: "Download", cls: "s1" }, { key: "tx", label: "Upload", cls: "s2" }],
     span, now, fmt: fmtBits, minTop: 8000, ticks: ticksFor(6),
@@ -163,7 +163,7 @@ function renderHistory() {
 // of them in a table whatever the range.
 function renderHistSpeed(span, now, ticks) {
   const tests = state.speedtests.filter((t) => t.ts >= now - span);
-  section("#hist-sp-legend").innerHTML = legend([{ cls: "s1", label: "Download" }, { cls: "s2", label: "Upload" }]);
+  $("#hist-sp-legend").innerHTML = legend([{ cls: "s1", label: "Download" }, { cls: "s2", label: "Upload" }]);
   const empty = tests.length >= 2 ? null
     : `${tests.length ? "Only one speed test" : "No speed tests"} in this range${state.histRange === "30d" ? "" : " · try a longer one"}`;
   // Mb/s as b/s, so the axis reads with fmtBits like the other charts.
@@ -179,10 +179,10 @@ function renderHistSpeed(span, now, ticks) {
     aria: "Speed test latency over time",
   });
   const recent = [...state.speedtests].reverse().slice(0, 8);
-  section("#hist-sp-table").innerHTML = recent.length
+  $("#hist-sp-table").innerHTML = recent.length
     ? `<table class="table compact"><thead><tr><th>When</th><th class="num">Download</th><th class="num">Upload</th><th class="num">Latency</th><th class="num">Data used</th></tr></thead><tbody>
       ${recent.map((r) => speedRow(r, `${shortDate(r.ts)} ${hhmm(r.ts)}`)).join("")}</tbody></table>`
-    : '<p class="muted small">No speed tests yet. Run one on the Connection page, or schedule them in Settings → Data and speed tests.</p>';
+    : '<p class="muted small">No speed tests yet. Run one on the Connection page, or schedule them in Settings → Data allowance.</p>';
 }
 
 // ------------------------------------------------------------------ privacy check
@@ -213,7 +213,7 @@ function renderLeak() {
         : `<div class="banner flat"><div class="grow"><span class="dot good"></span><b>No leak found.</b> Your lookups go through ${esc(orgs.join(", ") || "the VPN")}, not your local ISP.</div></div>`
       : `<div class="banner flat"><div class="grow"><span class="dot off"></span>You're not on a VPN, so this is just who answers your lookups: <b>${esc(orgs.join(", ") || "unknown")}</b>.</div></div>`;
   }
-  section("#leak-box").innerHTML = `
+  $("#leak-box").innerHTML = `
     <dl class="facts compact">
       <dt>VPN</dt><dd>${vpn ? (vpn.active ? `<span class="chip">On</span> via <span class="mono">${esc(vpn.interface)}</span>` : vpn.tunnels.length ? `Not routing traffic <span class="muted small">· tunnels: ${esc(vpn.tunnels.join(", "))}</span>` : "Off") : "Checking…"}</dd>
       ${r?.public ? `<dt>Seen from outside as</dt><dd><span class="mono">${esc(r.public.ip)}</span> <span class="muted small">· ${esc([r.public.org, r.public.country].filter(Boolean).join(" · "))}</span></dd>` : ""}

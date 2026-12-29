@@ -2,9 +2,7 @@
 //! elevated privileges: we nudge the OS into resolving every neighbour, read
 //! its ARP table, and ask devices to describe themselves over mDNS and SSDP.
 
-#[cfg(not(windows))]
-use crate::util::quiet_command;
-use crate::util::{is_unicast_mac, norm_mac};
+use crate::util::{is_unicast_mac, norm_mac, quiet_command};
 use simple_dns::rdata::RData;
 use simple_dns::{Name, Packet, PacketFlag, Question, CLASS, TYPE};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -15,30 +13,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// What the OS currently knows about a neighbour (Linux and Windows).
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub enum NeighbourState {
-    /// Answered within the last half minute or so.
-    Reachable,
-    /// Answered at some point; the device may be long gone.
-    Stale,
-    /// Being asked whether it's still there.
-    Checking,
-    /// Set by hand, so it says nothing about the device.
-    Fixed,
-}
-
-/// How recently a neighbour must have answered to count as here. A little more
-/// than the gap between presence checks, whose pings make the OS ask again.
-const ANSWERED_RECENTLY_S: u32 = 75;
-/// Oldest answer a newly listed neighbour may have. Linux dates one that spoke
-/// first a minute back, on top of the gap between readings.
-const NEW_ENTRY_S: u32 = 180;
-/// The OS waits 5 seconds before asking about a stale neighbour, and gives up
-/// about 3 seconds later. Counted from the end of the ping and TCP checks.
-pub const NEIGHBOUR_CHECK: Duration = Duration::from_secs(6);
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArpEntry {
     pub ip: Ipv4Addr,
@@ -47,35 +21,11 @@ pub struct ArpEntry {
     /// reachable ("Expire(I)"). It jumps back up whenever the device answers
     /// ARP, which sleeping laptops and phones still do via Wi-Fi offload.
     pub heard_expire_s: Option<u32>,
-    /// Linux and Windows only.
-    pub state: Option<NeighbourState>,
-    /// Linux only: seconds since the neighbour last proved it was there.
-    pub answered_s: Option<u32>,
-}
-
-impl ArpEntry {
-    /// Whether the OS itself vouches that the device answered just now. A stale
-    /// entry only counts with a recent answer on record.
-    fn answered_recently(&self) -> bool {
-        let recent = self.answered_s.map(|s| s <= ANSWERED_RECENTLY_S);
-        match self.state {
-            Some(NeighbourState::Reachable) => recent.unwrap_or(true),
-            Some(NeighbourState::Stale | NeighbourState::Checking) => recent.unwrap_or(false),
-            Some(NeighbourState::Fixed) | None => false,
-        }
-    }
-}
-
-/// Whether the OS is still asking a neighbour that hasn't shown up otherwise,
-/// so the table is worth reading again after `NEIGHBOUR_CHECK`.
-pub fn awaits_answer(table: &[ArpEntry], heard: impl Fn(Ipv4Addr) -> bool) -> bool {
-    table.iter().any(|e| e.state == Some(NeighbourState::Checking) && !heard(e.ip))
 }
 
 /// Remembers the last ARP table reading, to tell a device that just answered
 /// from a cached entry. A cached entry can outlive a departed device by many
-/// minutes, so only these changes, or
-/// the OS's own word, count as evidence that a device is there.
+/// minutes, so only these changes count as evidence that a device is there.
 #[derive(Default)]
 pub struct ArpMemory {
     seen: HashMap<Ipv4Addr, (String, u64, Option<u32>)>,
@@ -85,15 +35,13 @@ pub struct ArpMemory {
 impl ArpMemory {
     /// Addresses that answered ARP since the previous reading: a new or
     /// changed mapping, or (macOS) a reachability timer that was reset.
-    /// The very first reading only sets the baseline for these. A neighbour the
-    /// OS says answered recently always counts.
+    /// The very first reading only sets the baseline.
     pub fn fresh(&mut self, table: &[ArpEntry], now: u64) -> HashSet<Ipv4Addr> {
-        let mut out: HashSet<Ipv4Addr> = table.iter().filter(|e| e.answered_recently()).map(|e| e.ip).collect();
+        let mut out = HashSet::new();
         if self.primed {
             for e in table {
                 let answered = match self.seen.get(&e.ip) {
-                    // The whole table is new after switching networks, old entries too.
-                    None => e.answered_s.is_none_or(|s| s <= NEW_ENTRY_S),
+                    None => true,
                     Some((mac, _, _)) if *mac != e.mac => true,
                     Some((_, ts, Some(prev))) => e.heard_expire_s.is_some_and(|cur| {
                         let elapsed = (now.saturating_sub(*ts) / 1000) as u32;
@@ -133,21 +81,18 @@ pub fn read_arp_table(iface: &str, local_ip: Ipv4Addr) -> Vec<ArpEntry> {
     #[cfg(target_os = "linux")]
     {
         let _ = local_ip;
-        // `/proc/net/arp` has the same entries without their state, for
-        // systems without a full `ip`.
-        quiet_command("ip")
-            .args(["-4", "-s", "neigh", "show", "dev", iface])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_ip_neigh(&String::from_utf8_lossy(&o.stdout)))
-            .or_else(|| std::fs::read_to_string("/proc/net/arp").ok().map(|t| parse_linux_arp(&t, iface)))
+        std::fs::read_to_string("/proc/net/arp")
+            .map(|t| parse_linux_arp(&t, iface))
             .unwrap_or_default()
     }
     #[cfg(windows)]
     {
-        let _ = local_ip;
-        crate::sys_windows::neighbours(iface)
+        let _ = iface;
+        quiet_command("arp")
+            .arg("-a")
+            .output()
+            .map(|o| parse_windows_arp(&String::from_utf8_lossy(&o.stdout), local_ip))
+            .unwrap_or_default()
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -160,15 +105,13 @@ pub fn read_arp_table(iface: &str, local_ip: Ipv4Addr) -> Vec<ArpEntry> {
     }
 }
 
-pub(crate) fn entry(ip: &str, mac: &str) -> Option<ArpEntry> {
+fn entry(ip: &str, mac: &str) -> Option<ArpEntry> {
     let ip = ip.parse().ok()?;
     let mac = norm_mac(mac).filter(|m| is_unicast_mac(m))?;
     Some(ArpEntry {
         ip,
         mac,
         heard_expire_s: None,
-        state: None,
-        answered_s: None,
     })
 }
 
@@ -194,7 +137,7 @@ fn parse_expiry(s: &str) -> Option<u32> {
 }
 
 /// macOS `arp -anl`:
-/// `192.168.0.1   a8:29:48:0:a0:5  2m25s  2m11s  en0  1`
+/// `192.168.0.1   a8:29:48:68:53:3  2m25s  2m11s  en0  1`
 /// (neighbour, link-layer address, Expire(O), Expire(I), interface, …)
 #[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
 pub fn parse_bsd_arp_long(text: &str, iface: &str) -> Vec<ArpEntry> {
@@ -207,31 +150,6 @@ pub fn parse_bsd_arp_long(text: &str, iface: &str) -> Vec<ArpEntry> {
             }
             let mut e = entry(cols[0], cols[1])?;
             e.heard_expire_s = parse_expiry(cols[3]);
-            Some(e)
-        })
-        .collect()
-}
-
-/// Linux `ip -4 -s neigh show dev wlan0`:
-/// `192.168.0.1 lladdr 02:00:00:00:00:01 ref 1 used 10/8/3 probes 1 REACHABLE`
-/// The second number after `used` is seconds since it last answered. Some
-/// versions leave out the space before `probes`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn parse_ip_neigh(text: &str) -> Vec<ArpEntry> {
-    text.lines()
-        .filter_map(|line| {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            let after = |key: &str| cols.iter().position(|c| *c == key).and_then(|i| cols.get(i + 1));
-            let state = match *cols.last()? {
-                "REACHABLE" => NeighbourState::Reachable,
-                "STALE" => NeighbourState::Stale,
-                "DELAY" | "PROBE" => NeighbourState::Checking,
-                "PERMANENT" => NeighbourState::Fixed,
-                _ => return None, // FAILED, INCOMPLETE, NOARP
-            };
-            let mut e = entry(cols[0], after("lladdr")?)?;
-            e.state = Some(state);
-            e.answered_s = after("used").and_then(|u| u.split('/').nth(1)).and_then(|s| s.parse().ok());
             Some(e)
         })
         .collect()
@@ -250,6 +168,25 @@ pub fn parse_linux_arp(text: &str, iface: &str) -> Vec<ArpEntry> {
             entry(cols[0], cols[3])
         })
         .collect()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Windows `arp -a`, grouped by `Interface: <ip> --- 0x5` sections.
+pub fn parse_windows_arp(text: &str, local_ip: Ipv4Addr) -> Vec<ArpEntry> {
+    let mut in_section = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Interface:") {
+            in_section = rest.split_whitespace().next() == Some(&local_ip.to_string());
+            continue;
+        }
+        let cols: Vec<&str> = t.split_whitespace().collect();
+        if in_section && cols.len() >= 3 && cols[2].eq_ignore_ascii_case("dynamic") {
+            out.extend(entry(cols[0], cols[1]));
+        }
+    }
+    out
 }
 
 /// Reverse DNS for each address, giving up on stragglers after `timeout`.
@@ -570,9 +507,6 @@ pub const COMMON_PORTS: &[u16] = &[
 pub struct PortProbeResult {
     pub open: Vec<u16>,
     pub banners: BTreeMap<u16, String>,
-    /// Something came back: a port accepted or refused. `false` when every
-    /// try timed out, as with a device that is asleep or gone.
-    pub answered: bool,
 }
 
 /// TCP connect check plus safe, read-only banner identification (SSH/FTP/SMTP
@@ -583,20 +517,15 @@ pub fn check_ports_with_banners(ip: Ipv4Addr) -> PortProbeResult {
         .map(|&port| {
             thread::spawn(move || {
                 let addr = SocketAddr::from((ip, port));
-                let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
-                    Ok(s) => s,
-                    Err(e) => return (e.kind() == std::io::ErrorKind::ConnectionRefused, None),
-                };
+                let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
                 let banner = grab_banner(&mut stream, port);
-                (true, Some((port, banner)))
+                Some((port, banner))
             })
         })
         .collect();
     let mut out = PortProbeResult::default();
     for h in handles {
-        let Ok((answered, found)) = h.join() else { continue };
-        out.answered |= answered;
-        if let Some((port, banner)) = found {
+        if let Ok(Some((port, banner))) = h.join() {
             out.open.push(port);
             if let Some(b) = banner {
                 out.banners.insert(port, b);
@@ -745,12 +674,6 @@ mod tests {
     use simple_dns::ResourceRecord;
 
     #[test]
-    fn a_refused_port_is_an_answer() {
-        // This computer refuses closed ports straight away.
-        assert!(check_ports_with_banners(Ipv4Addr::LOCALHOST).answered);
-    }
-
-    #[test]
     fn parses_macos_arp_with_expiry() {
         let text = "Neighbor                Linklayer Address Expire(O) Expire(I)          Netif Refs Prbs\n\
 192.168.0.1             0:11:22:33:44:55  2m25s     2m11s          en0    1\n\
@@ -766,15 +689,11 @@ mod tests {
                     ip: Ipv4Addr::new(192, 168, 0, 1),
                     mac: "00:11:22:33:44:55".into(),
                     heard_expire_s: Some(131),
-                    state: None,
-                    answered_s: None,
                 },
                 ArpEntry {
                     ip: Ipv4Addr::new(192, 168, 0, 103),
                     mac: "72:00:00:00:a0:01".into(),
                     heard_expire_s: Some(4),
-                    state: None,
-                    answered_s: None,
                 },
             ]
         );
@@ -789,8 +708,6 @@ mod tests {
             ip: Ipv4Addr::new(10, 0, 0, ip),
             mac: mac.into(),
             heard_expire_s: exp,
-            state: None,
-            answered_s: None,
         };
         let mut m = ArpMemory::default();
         // The first reading is a baseline, even for entries that look new.
@@ -805,51 +722,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ip_neigh_states_and_ages() {
-        let text = "192.168.1.1 lladdr 02:00:00:00:00:01 ref 1 used 207/0/207probes 4 REACHABLE \n\
-192.168.1.2 dev wlan0 lladdr 02:00:00:00:00:02 used 900/905/880 probes 1 STALE\n\
-192.168.1.3 lladdr 02:00:00:00:00:03 router ref 1 used 2/40/2 probes 0 DELAY\n\
-192.168.1.4 lladdr 02:00:00:00:00:04 used 9/9/9 probes 6 FAILED\n\
-192.168.1.5  used 9/9/9 probes 6 INCOMPLETE\n\
-192.168.1.6 lladdr 02:00:00:00:00:06 PERMANENT\n";
-        let got: Vec<_> = parse_ip_neigh(text).iter().map(|e| (e.ip.octets()[3], e.state.unwrap(), e.answered_s)).collect();
-        use NeighbourState::*;
-        assert_eq!(got, [(1, Reachable, Some(0)), (2, Stale, Some(905)), (3, Checking, Some(40)), (6, Fixed, None)]);
-    }
-
-    #[test]
-    fn neighbour_state_counts_only_with_a_recent_answer() {
-        let e = |state, answered_s| ArpEntry { state: Some(state), answered_s, ..entry("10.0.0.7", "02:00:00:00:00:07").unwrap() };
-        use NeighbourState::*;
-        for (state, age, here) in [
-            (Reachable, None, true),
-            (Reachable, Some(10), true),
-            (Stale, Some(60), true),
-            // Long gone, or no way to tell.
-            (Stale, Some(900), false),
-            (Stale, None, false),
-            (Checking, None, false),
-            (Checking, Some(900), false),
-            (Fixed, Some(1), false),
-        ] {
-            let mut m = ArpMemory::default();
-            // The first reading, and again once the entry is known.
-            for now in [0, 60_000] {
-                assert_eq!(!m.fresh(&[e(state, age)], now).is_empty(), here, "{state:?} {age:?}");
-            }
-        }
-        // Newly listed since the first reading.
-        for (age, here) in [(Some(130), true), (Some(900), false), (None, true)] {
-            let mut m = ArpMemory::default();
-            m.fresh(&[], 0);
-            assert_eq!(!m.fresh(&[e(Stale, age)], 60_000).is_empty(), here, "{age:?}");
-        }
-        assert!(awaits_answer(&[e(Checking, None)], |_| false));
-        assert!(!awaits_answer(&[e(Checking, None)], |_| true));
-        assert!(!awaits_answer(&[e(Stale, None)], |_| false));
-    }
-
-    #[test]
     fn parses_linux_arp() {
         let text = "IP address       HW type     Flags       HW address            Mask     Device\n\
 192.168.1.1      0x1         0x2         a4:91:b1:00:00:01     *        wlan0\n\
@@ -858,6 +730,14 @@ mod tests {
         let e = parse_linux_arp(text, "wlan0");
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].mac, "a4:91:b1:00:00:01");
+    }
+
+    #[test]
+    fn parses_windows_arp_for_our_interface_only() {
+        let text = "\r\nInterface: 192.168.0.110 --- 0x5\r\n  Internet Address      Physical Address      Type\r\n  192.168.0.1           a4-91-b1-00-00-01     dynamic   \r\n  192.168.0.255         ff-ff-ff-ff-ff-ff     static    \r\n\r\nInterface: 172.20.0.1 --- 0x9\r\n  172.20.0.5            00-15-5d-00-00-05     dynamic   \r\n";
+        let e = parse_windows_arp(text, Ipv4Addr::new(192, 168, 0, 110));
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].ip, Ipv4Addr::new(192, 168, 0, 1));
     }
 
     #[test]

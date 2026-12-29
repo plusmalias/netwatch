@@ -139,19 +139,13 @@ pub struct DevicePorts {
     /// This was the device's first audit, so it is the baseline.
     pub baseline: bool,
     pub checked_at: u64,
-    /// The device really answered. Older versions didn't record this, so an
-    /// old result without open ports may be from a device that was asleep.
-    pub answered: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct PortRun {
     pub ts: u64,
-    /// Devices that answered.
     pub devices: usize,
-    /// Devices that didn't answer; their earlier result is kept.
-    pub silent: usize,
     /// Ports that newly opened, and ports that closed, across all devices.
     pub opened: usize,
     pub closed: usize,
@@ -165,9 +159,8 @@ impl PortRun {
     /// "Port audit: 7 devices checked, 1 change"
     pub fn summary(&self) -> String {
         let n = self.changes();
-        let silent = if self.silent > 0 { format!(", {} didn't answer", self.silent) } else { String::new() };
         format!(
-            "Port audit: {} device{} checked, {} change{}{silent}",
+            "Port audit: {} device{} checked, {} change{}",
             self.devices,
             if self.devices == 1 { "" } else { "s" },
             n,
@@ -192,7 +185,6 @@ pub struct DeviceScan {
     pub name: String,
     pub ip: String,
     pub open: Vec<u16>,
-    pub answered: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -202,21 +194,18 @@ pub struct PortOutcome {
     pub opened: Vec<(DeviceScan, u16)>,
 }
 
-/// Folds a finished run into the saved state. A device that didn't answer
-/// keeps its earlier result, so waking up later doesn't look like new ports.
+/// Folds a finished run into the saved state.
 pub fn apply_port_scan(audit: &mut PortAudit, scans: Vec<DeviceScan>, now: u64) -> PortOutcome {
     let mut run = PortRun {
         ts: now,
-        devices: scans.iter().filter(|s| s.answered).count(),
-        silent: scans.iter().filter(|s| !s.answered).count(),
+        devices: scans.len(),
         ..Default::default()
     };
     let mut opened = Vec::new();
-    for mut s in scans.into_iter().filter(|s| s.answered) {
+    for mut s in scans {
         s.open.sort_unstable();
         s.open.dedup();
-        let prev = audit.devices.get(&s.mac).filter(|d| d.answered || !d.open.is_empty());
-        let diff = diff_ports(prev.map(|d| d.open.as_slice()), &s.open);
+        let diff = diff_ports(audit.devices.get(&s.mac).map(|d| d.open.as_slice()), &s.open);
         run.opened += diff.opened.len();
         run.closed += diff.closed.len();
         opened.extend(diff.opened.iter().map(|p| (s.clone(), *p)));
@@ -231,7 +220,6 @@ pub fn apply_port_scan(audit: &mut PortAudit, scans: Vec<DeviceScan>, now: u64) 
                 closed: diff.closed,
                 baseline: diff.baseline,
                 checked_at: now,
-                answered: true,
             },
         );
     }
@@ -267,7 +255,7 @@ pub fn port_alert(dev: &DeviceScan, port: u16) -> AlertDraft {
         kind: "port_audit",
         key: format!("{}:{port}", dev.mac),
         title: format!("New open port on {name}: {port}"),
-        detail: format!("{name} ({}) now accepts connections on {what}; it was closed the last time a port audit reached this device. {advice}", dev.ip),
+        detail: format!("{name} ({}) now accepts connections on {what}; it was closed at the previous port audit. {advice}", dev.ip),
     }
 }
 
@@ -286,7 +274,7 @@ pub fn port_summary_alert(outcome: &PortOutcome) -> AlertDraft {
         key: run.ts.to_string(),
         title: run.summary(),
         detail: if bits.is_empty() {
-            "Every device that answered has the same open ports as before (or this was its first look).".into()
+            "Every device has the same open ports as at the previous audit (or this was its first look).".into()
         } else {
             format!("{}.", bits.join(", "))
         },
@@ -461,18 +449,6 @@ pub fn risky_location(path: &str) -> Option<&'static str> {
             "runs from a temporary folder"
         });
     }
-    // Windows paths. A program's own folder under AppData is normal there.
-    let win = path.to_ascii_lowercase().replace('/', "\\");
-    if win.contains("\\appdata\\local\\temp\\") || win.contains("\\windows\\temp\\") || win.starts_with("%temp%") || win.starts_with("%tmp%") {
-        return Some("runs from a temporary folder");
-    }
-    if win.contains("\\users\\public\\") {
-        return Some("runs from the shared folder every user can write to");
-    }
-    // Linux keeps ordinary programs in these.
-    if cfg!(target_os = "linux") && ["/.local/", "/.config/", "/.var/"].iter().any(|d| path.contains(d)) {
-        return None;
-    }
     Path::new(path)
         .components()
         .any(|c| matches!(c, std::path::Component::Normal(n) if n.to_string_lossy().starts_with('.')))
@@ -490,52 +466,6 @@ pub fn launch_risk(item: &LaunchParsed, signed: Option<bool>) -> Option<String> 
         }
     }
     (signed == Some(false)).then(|| "has a missing or invalid code signature".to_string())
-}
-
-/// Programs that run a script or library named in their arguments.
-const RUNNERS: [&str; 19] = [
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "perl", "ruby", "node", "php", "osascript", "cmd", "powershell", "pwsh", "wscript", "cscript", "rundll32", "java",
-];
-
-/// The file whose contents decide what a startup item does: its program, or
-/// the script it hands to a shell. Other arguments are often logs or settings
-/// that change all day. `None` when there's no full path to look at.
-pub fn watched_file(item: &LaunchParsed) -> Option<String> {
-    let full = |p: &str| p.starts_with('/') || p.starts_with('%') || p.get(1..3) == Some(":\\");
-    let program = item.program.as_deref()?;
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    if RUNNERS.contains(&name) {
-        // On Windows `/c` is an option, not a path.
-        let windows = program.contains('\\') || program.to_ascii_lowercase().ends_with(".exe");
-        if let Some(script) = item.args.iter().find(|a| full(a) && !(windows && a.starts_with('/'))) {
-            return Some(script.clone());
-        }
-    }
-    full(program).then(|| program.to_string())
-}
-
-/// Enough to notice that a file was replaced, without reading it.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct FileStamp {
-    pub size: u64,
-    pub mtime_ms: u64,
-}
-
-pub fn file_stamp(path: &str) -> Option<FileStamp> {
-    let m = std::fs::metadata(expand_vars(path, &|n| std::env::var(n).ok())).ok().filter(|m| m.is_file())?;
-    let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(FileStamp { size: m.len(), mtime_ms: mtime.as_millis() as u64 })
-}
-
-/// `%APPDATA%\x.exe` with the variable filled in, as Windows does for startup items.
-fn expand_vars(path: &str, var: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut parts = path.splitn(3, '%');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(""), Some(name), Some(rest)) => var(name).map_or_else(|| path.to_string(), |v| v + rest),
-        _ => path.to_string(),
-    }
 }
 
 /// A launch plist found on disk.
@@ -565,10 +495,7 @@ pub fn scan_launch_items(dirs: &[LaunchDir], read: &mut dyn FnMut(&Path) -> Opti
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                // systemd unit files that are links only switch on a unit from elsewhere.
-                let ours = name.eq_ignore_ascii_case(OWN_PLIST) || name.eq_ignore_ascii_case("NetWatch.desktop");
-                let known = name.ends_with(".plist") || name.ends_with(".desktop") || (name.ends_with(".service") && !p.is_symlink());
-                known && !name.starts_with('.') && !ours
+                name.ends_with(".plist") && !name.starts_with('.') && !name.eq_ignore_ascii_case(OWN_PLIST)
             })
             .collect();
         files.sort();
@@ -590,21 +517,8 @@ pub fn scan_launch_items(dirs: &[LaunchDir], read: &mut dyn FnMut(&Path) -> Opti
 pub struct KnownLaunch {
     pub first_seen: u64,
     pub new: bool,
-    /// `codesign -v` result for items that appeared or changed after the baseline.
+    /// `codesign -v` result for items that appeared after the baseline.
     pub signed: Option<bool>,
-    pub label: String,
-    pub program: Option<String>,
-    pub args: Vec<String>,
-    /// The file it runs (see `watched_file`) as last seen; `None` if it was never there.
-    pub file: Option<FileStamp>,
-    /// `codesign -v` result for that file, baseline items included, so an
-    /// item that was never signed isn't reported as having lost its signature.
-    pub file_signed: Option<bool>,
-    /// The file changed and failed `codesign -v` at the last look. An update
-    /// may have been half done, so it only counts if it still fails next time.
-    pub recheck: bool,
-    /// When a change to what it runs was last reported.
-    pub changed: Option<u64>,
 }
 
 /// A startup item as the page shows it.
@@ -618,8 +532,6 @@ pub struct LaunchItem {
     pub scope: String,
     pub new: bool,
     pub first_seen: u64,
-    /// When what it runs was last reported as changed.
-    pub changed: Option<u64>,
     /// Why it looks risky, if it does.
     pub risk: Option<String>,
 }
@@ -628,153 +540,53 @@ pub struct LaunchItem {
 #[serde(default)]
 pub struct LaunchAudit {
     pub baseline_at: Option<u64>,
-    /// Everything ever seen, by where it's defined (file or registry value).
-    pub seen: BTreeMap<String, KnownLaunch>,
-    /// What older versions saved: items by name only. Emptied by the first
-    /// scan, which moves them to `seen`.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// Everything ever seen, by label (or file name).
     pub known: BTreeMap<String, KnownLaunch>,
     /// The last scan.
     pub items: Vec<LaunchItem>,
     pub scanned_at: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum LaunchChange {
-    /// A new item. `same_name`: one with this name already existed elsewhere.
-    Added { same_name: bool },
-    /// It now runs another program, or the same one with other arguments.
-    Command { from: String, to: String },
-    /// The file it runs was replaced, in a way worth reporting.
-    File { file: String, why: String },
-}
-
 #[derive(Debug, PartialEq)]
 pub struct LaunchFinding {
     pub item: LaunchItem,
-    pub change: LaunchChange,
 }
 
-/// The command line as shown in an alert.
-fn command_text(program: Option<&str>, args: &[String]) -> String {
-    let full = program.into_iter().chain(args.iter().map(String::as_str)).collect::<Vec<_>>().join(" ");
-    match full.char_indices().nth(200) {
-        _ if full.is_empty() => "an unknown program".into(),
-        Some((cut, _)) => format!("{}…", &full[..cut]),
-        None => full,
-    }
-}
-
-/// Folds a scan into the saved state and returns the items that are new or
-/// run something else since the last scan. `signer` runs `codesign -v`; it is
-/// asked once per item and again when what the item runs changed. `stamp`
-/// looks at a file on disk.
-///
-/// App updates replace programs all the time, so a changed file at the same
-/// path only counts when its signature broke, when it sits where any program
-/// could have written it, or when it is the startup item itself.
-pub fn update_launch(
-    audit: &mut LaunchAudit,
-    scanned: &[ScannedItem],
-    now: u64,
-    signer: &mut dyn FnMut(&str) -> Option<bool>,
-    stamp: &mut dyn FnMut(&str) -> Option<FileStamp>,
-) -> Vec<LaunchFinding> {
+/// Folds a scan into the saved state and returns the items that are new since
+/// the baseline. `signer` runs `codesign -v` and is only asked about those.
+pub fn update_launch(audit: &mut LaunchAudit, scanned: &[ScannedItem], now: u64, signer: &mut dyn FnMut(&str) -> Option<bool>) -> Vec<LaunchFinding> {
     let baseline = audit.baseline_at.is_none();
     let mut findings = Vec::new();
     let mut items = Vec::new();
     for s in scanned {
-        let p = &s.parsed;
-        let file = watched_file(p);
-        let file_now = file.as_deref().and_then(|f| stamp(f));
-        let mut change = None;
-        let old = audit.seen.get(&s.path).cloned();
-        let mut k = match old {
-            None => {
-                let signed = p.program.as_deref().and_then(|p| signer(p));
-                // An item an older version knew by name is taken over quietly.
-                let known = audit.known.get(&p.label).cloned();
-                let mut k = known.clone().unwrap_or(KnownLaunch { first_seen: now, new: !baseline, ..Default::default() });
-                if known.is_none() && !baseline {
-                    k.signed = signed;
-                    change = Some(LaunchChange::Added {
-                        same_name: audit.seen.iter().any(|(path, o)| *path != s.path && o.label == p.label),
-                    });
-                }
-                k.file = file_now;
-                k.file_signed = signed;
-                k
-            }
-            Some(mut k) if k.program != p.program || k.args != p.args => {
-                change = Some(LaunchChange::Command {
-                    from: command_text(k.program.as_deref(), &k.args),
-                    to: command_text(p.program.as_deref(), &p.args),
-                });
-                k.signed = p.program.as_deref().and_then(|p| signer(p));
-                k.file = file_now;
-                k.file_signed = k.signed;
-                k.recheck = false;
-                k
-            }
-            // A file that's missing right now may be mid-update or on a drive
-            // that isn't connected: keep what was known.
-            Some(mut k) if file_now.is_some() && k.file != file_now => {
-                let file = file.unwrap_or_default();
-                let signed = p.program.as_deref().and_then(|p| signer(p));
-                let broke = signed == Some(false) && k.file_signed != Some(false);
-                if broke && !k.recheck {
-                    k.recheck = true;
-                } else {
-                    let why = if broke {
-                        Some("now has a missing or invalid code signature".to_string())
-                    } else if let Some(why) = risky_location(&file) {
-                        Some(why.to_string())
-                    } else {
-                        (file == s.path).then(|| "is the startup item itself".to_string())
-                    };
-                    // Judge it by its new signature, unless it never had one.
-                    if broke || k.signed.is_some() {
-                        k.signed = signed;
-                    }
-                    k.file = file_now;
-                    k.file_signed = signed;
-                    k.recheck = false;
-                    change = why.map(|why| LaunchChange::File { file, why });
-                }
-                k
-            }
-            Some(mut k) => {
-                k.recheck = false;
-                k
-            }
-        };
-        k.label = p.label.clone();
-        k.program = p.program.clone();
-        k.args = p.args.clone();
-        if matches!(change, Some(LaunchChange::Command { .. } | LaunchChange::File { .. })) {
-            k.changed = Some(now);
+        let key = s.parsed.label.clone();
+        let is_new = !audit.known.contains_key(&key);
+        if is_new {
+            let signed = if baseline { None } else { s.parsed.program.as_deref().and_then(|p| signer(p)) };
+            audit.known.insert(
+                key.clone(),
+                KnownLaunch {
+                    first_seen: now,
+                    new: !baseline,
+                    signed,
+                },
+            );
         }
+        let known = &audit.known[&key];
         let item = LaunchItem {
-            label: p.label.clone(),
+            label: s.parsed.label.clone(),
             path: s.path.clone(),
-            program: p.program.clone(),
-            run_at_load: p.run_at_load,
+            program: s.parsed.program.clone(),
+            run_at_load: s.parsed.run_at_load,
             scope: s.scope.to_string(),
-            new: k.new,
-            first_seen: k.first_seen,
-            changed: k.changed,
-            risk: launch_risk(p, k.signed),
+            new: known.new,
+            first_seen: known.first_seen,
+            risk: launch_risk(&s.parsed, known.signed),
         };
-        audit.seen.insert(s.path.clone(), k);
-        if let Some(change) = change {
-            findings.push(LaunchFinding { item: item.clone(), change });
+        if is_new && !baseline {
+            findings.push(LaunchFinding { item: item.clone() });
         }
         items.push(item);
-    }
-    // Names from an older version vouch for one scan only, or a new item could
-    // reuse one. An empty scan may just have failed.
-    if !scanned.is_empty() {
-        audit.known.clear();
     }
     audit.items = items;
     audit.scanned_at = Some(now);
@@ -786,43 +598,18 @@ pub fn launch_alert(f: &LaunchFinding) -> AlertDraft {
     let i = &f.item;
     let program = i.program.as_deref().unwrap_or("an unknown program");
     let risk = i.risk.as_ref().map(|r| format!(" Warning: it {r}.")).unwrap_or_default();
-    let remove = format!("remove it ({}) and run a malware scan.", i.path);
-    // Changes get their own keys, so muting or merging "new item" can't hide them.
-    let (key, title, detail) = match &f.change {
-        LaunchChange::Added { same_name } => (
-            i.path.clone(),
-            format!("New startup item: {}", i.label),
-            format!(
-                "{} was added to {} and will run {program}{}.{risk}{} Malware often installs itself this way to survive a restart. If you didn't just install something that does this, {remove}",
-                i.label,
-                i.scope,
-                if i.run_at_load { " every time you log in or start up" } else { " when the system decides to" },
-                if *same_name { " Another startup item already uses this name, which can be a way to go unnoticed." } else { "" },
-            ),
-        ),
-        LaunchChange::Command { from, to } => (
-            format!("{}|{to}", i.path),
-            format!("Startup item changed: {}", i.label),
-            format!(
-                "{} (in {}) used to run {from} and now runs {to}.{risk} An update or a changed setting can do this, but malware also takes over startup items you already trust. If you didn't update or change it, {remove}",
-                i.label, i.scope
-            ),
-        ),
-        LaunchChange::File { file, why } => (
-            format!("{}|file", i.path),
-            format!("Startup program replaced: {}", i.label),
-            format!(
-                "The file that {} (in {}) runs, {file}, was replaced, and it {why}. That can be an ordinary update, but malware also swaps files that start by themselves. If you didn't update or change it, {remove}",
-                i.label, i.scope
-            ),
-        ),
-    };
     AlertDraft {
         severity: if i.risk.is_some() { Severity::High } else { Severity::Medium },
         kind: "launch_item",
-        key,
-        title,
-        detail,
+        key: i.path.clone(),
+        title: format!("New startup item: {}", i.label),
+        detail: format!(
+            "{} was added to {} and will run {program}{}.{risk} Malware often installs itself this way to survive a restart. If you didn't just install something that does this, remove it ({}) and run a malware scan.",
+            i.label,
+            i.scope,
+            if i.run_at_load { " every time you log in or start up" } else { " when launchd decides to" },
+            i.path
+        ),
     }
 }
 
@@ -839,10 +626,9 @@ pub fn read_launch_plist(path: &Path) -> Option<LaunchParsed> {
     parse_launch_json(&String::from_utf8_lossy(&out.stdout), stem)
 }
 
-/// Reads an autostart entry or a systemd unit.
-#[cfg(target_os = "linux")]
-pub fn read_launch_plist(path: &Path) -> Option<LaunchParsed> {
-    crate::sys_linux::parse_startup(&std::fs::read_to_string(path).ok()?, path.file_name()?.to_str()?)
+#[cfg(not(target_os = "macos"))]
+pub fn read_launch_plist(_path: &Path) -> Option<LaunchParsed> {
+    None
 }
 
 /// `codesign -v`: whether `program` has a valid code signature. `None` when
@@ -861,25 +647,7 @@ pub fn codesign_ok(_program: &str) -> Option<bool> {
     None
 }
 
-/// The folders Linux desktops and systemd run startup items from. Units a
-/// package ships live in /usr/lib/systemd, which isn't watched.
-#[cfg(target_os = "linux")]
-pub fn launch_dirs() -> Vec<LaunchDir> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-    let mut dirs = Vec::new();
-    if let Some(c) = config {
-        dirs.push(LaunchDir { dir: c.join("autostart"), scope: "your login items" });
-        dirs.push(LaunchDir { dir: c.join("systemd/user"), scope: "your login items" });
-    }
-    dirs.push(LaunchDir { dir: "/etc/xdg/autostart".into(), scope: "all users' login items" });
-    dirs.push(LaunchDir { dir: "/etc/systemd/system".into(), scope: "system services" });
-    dirs
-}
-
 /// The folders macOS runs startup items from.
-#[cfg(target_os = "macos")]
 pub fn launch_dirs() -> Vec<LaunchDir> {
     let mut dirs = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
@@ -1310,43 +1078,7 @@ mod tests {
     }
 
     fn scan(mac: &str, open: &[u16]) -> DeviceScan {
-        DeviceScan { mac: mac.into(), name: format!("Device {mac}"), ip: "192.168.0.5".into(), open: open.to_vec(), answered: true }
-    }
-
-    fn asleep(mac: &str) -> DeviceScan {
-        DeviceScan { answered: false, ..scan(mac, &[]) }
-    }
-
-    #[test]
-    fn a_device_that_was_asleep_is_compared_with_its_last_answer() {
-        let mut a = PortAudit::default();
-        apply_port_scan(&mut a, vec![scan("aa", &[22]), asleep("bb")], 1_000);
-        // Never answered: nothing to record, not "no ports".
-        assert!(!a.devices.contains_key("bb"));
-        let o = apply_port_scan(&mut a, vec![asleep("aa"), scan("bb", &[80])], 2_000);
-        assert_eq!(o.run, PortRun { ts: 2_000, devices: 1, silent: 1, opened: 0, closed: 0 });
-        assert_eq!(o.run.summary(), "Port audit: 1 device checked, 0 changes, 1 didn't answer");
-        assert_eq!((a.devices["aa"].open.as_slice(), a.devices["aa"].checked_at), (&[22u16][..], 1_000));
-        // Awake again: only the port that really is new counts.
-        let o = apply_port_scan(&mut a, vec![scan("aa", &[22, 23])], 3_000);
-        assert_eq!(o.opened.iter().map(|x| x.1).collect::<Vec<_>>(), [23]);
-        // A device that answers without open ports does count.
-        apply_port_scan(&mut a, vec![scan("aa", &[])], 4_000);
-        assert_eq!(apply_port_scan(&mut a, vec![scan("aa", &[23])], 5_000).opened.len(), 1);
-    }
-
-    #[test]
-    fn old_port_results_load_and_empty_ones_are_not_trusted() {
-        let old = r#"{"last_run":1000,"devices":{
-            "aa":{"mac":"aa","name":"A","ip":"192.168.0.5","open":[80],"opened":[],"closed":[],"baseline":true,"checked_at":1000},
-            "bb":{"mac":"bb","name":"B","ip":"192.168.0.6","open":[],"opened":[],"closed":[22],"baseline":false,"checked_at":1000}},
-            "runs":[{"ts":1000,"devices":2,"opened":0,"closed":1}]}"#;
-        let mut a: PortAudit = serde_json::from_str(old).unwrap();
-        assert_eq!((a.runs[0].devices, a.runs[0].silent), (2, 0));
-        // bb may have been asleep when "no ports" was saved.
-        let o = apply_port_scan(&mut a, vec![scan("aa", &[80, 443]), scan("bb", &[22])], 2_000);
-        assert_eq!(o.opened.iter().map(|x| (x.0.mac.as_str(), x.1)).collect::<Vec<_>>(), [("aa", 443)]);
-        assert!(a.devices["bb"].baseline);
+        DeviceScan { mac: mac.into(), name: format!("Device {mac}"), ip: "192.168.0.5".into(), open: open.to_vec() }
     }
 
     #[test]
@@ -1355,7 +1087,7 @@ mod tests {
         // First run: baselines only.
         let o = apply_port_scan(&mut a, vec![scan("aa", &[80, 22]), scan("bb", &[])], 1_000);
         assert!(o.opened.is_empty());
-        assert_eq!(o.run, PortRun { ts: 1_000, devices: 2, ..Default::default() });
+        assert_eq!(o.run, PortRun { ts: 1_000, devices: 2, opened: 0, closed: 0 });
         assert!(a.devices["aa"].baseline && a.devices["bb"].baseline);
         assert_eq!(a.devices["aa"].open, vec![22, 80]);
 
@@ -1363,7 +1095,7 @@ mod tests {
         let o = apply_port_scan(&mut a, vec![scan("aa", &[22, 23]), scan("bb", &[]), scan("cc", &[3389])], 2_000);
         assert_eq!(o.opened.len(), 1);
         assert_eq!((o.opened[0].0.mac.as_str(), o.opened[0].1), ("aa", 23));
-        assert_eq!(o.run, PortRun { ts: 2_000, devices: 3, silent: 0, opened: 1, closed: 1 });
+        assert_eq!(o.run, PortRun { ts: 2_000, devices: 3, opened: 1, closed: 1 });
         assert_eq!(a.devices["aa"].opened, vec![23]);
         assert_eq!(a.devices["aa"].closed, vec![80]);
         assert!(!a.devices["aa"].baseline);
@@ -1384,7 +1116,7 @@ mod tests {
 
     #[test]
     fn summary_wording_and_run_history() {
-        let r = PortRun { ts: 1, devices: 7, opened: 1, ..Default::default() };
+        let r = PortRun { ts: 1, devices: 7, opened: 1, closed: 0 };
         assert_eq!(r.summary(), "Port audit: 7 devices checked, 1 change");
         assert_eq!(PortRun { devices: 1, ..Default::default() }.summary(), "Port audit: 1 device checked, 0 changes");
         let mut a = PortAudit::default();
@@ -1560,11 +1292,8 @@ mod tests {
         // A shell running a script from a risky place.
         let sh = parsed("c", "/bin/sh", &["-c", "/Users/Shared/run.sh"]);
         assert!(launch_risk(&sh, Some(true)).unwrap().contains("shared folder"));
-        let hidden = parsed("d", "/bin/zsh", &["/Users/x/.stash/bin/x"]);
+        let hidden = parsed("d", "/bin/zsh", &["/Users/x/.local/bin/x"]);
         assert!(launch_risk(&hidden, None).unwrap().contains("hidden folder"));
-        // ~/.local/bin is an ordinary place for programs on Linux only.
-        let local = parsed("d", "/bin/zsh", &["/Users/x/.local/bin/x"]);
-        assert_eq!(launch_risk(&local, None).is_none(), cfg!(target_os = "linux"));
         // Non-path arguments don't count.
         let flags = parsed("e", "/usr/bin/tool", &["--dir=/tmp/x", "-v"]);
         assert_eq!(launch_risk(&flags, None), None);
@@ -1582,10 +1311,10 @@ mod tests {
             asked.borrow_mut().push(p.to_string());
             Some(!p.contains("unsigned"))
         };
-        // Baseline: nothing alerts and signatures are only noted, but a
+        // Baseline: nothing alerts, nothing is run through codesign, but a
         // risky-path item is still marked on the page.
         let base = vec![item("com.a", "/Applications/A.app/a"), item("com.b", "/tmp/old")];
-        assert!(update_launch(&mut a, &base, 10, &mut signer, &mut |_| None).is_empty());
+        assert!(update_launch(&mut a, &base, 10, &mut signer).is_empty());
         assert_eq!(a.baseline_at, Some(10));
         assert!(a.items.iter().all(|i| !i.new));
         assert!(a.items[1].risk.as_ref().unwrap().contains("temporary"));
@@ -1596,7 +1325,7 @@ mod tests {
         next.push(item("com.c", "/Applications/C.app/c"));
         next.push(item("com.d", "/var/tmp/d"));
         next.push(item("com.e", "/usr/local/unsigned/e"));
-        let found = update_launch(&mut a, &next, 20, &mut signer, &mut |_| None);
+        let found = update_launch(&mut a, &next, 20, &mut signer);
         let labels: Vec<_> = found.iter().map(|f| f.item.label.as_str()).collect();
         assert_eq!(labels, vec!["com.c", "com.d", "com.e"]);
         let alerts: Vec<_> = found.iter().map(launch_alert).collect();
@@ -1607,144 +1336,15 @@ mod tests {
         assert!(alerts.iter().all(|a| a.kind == "launch_item"));
         assert_eq!(alerts[0].key, "/Users/x/Library/LaunchAgents/com.c.plist");
         assert!(alerts[0].title.contains("com.c") && alerts[0].detail.contains("/Applications/C.app/c"));
-        // codesign ran once per item.
-        assert_eq!(*asked.borrow(), vec!["/Applications/A.app/a", "/tmp/old", "/Applications/C.app/c", "/var/tmp/d", "/usr/local/unsigned/e"]);
+        // codesign only ran for the new items.
+        assert_eq!(*asked.borrow(), vec!["/Applications/C.app/c", "/var/tmp/d", "/usr/local/unsigned/e"]);
         // They stay marked new and flagged on the page; nothing re-alerts.
         assert!(a.items.iter().filter(|i| i.new).count() == 3);
         assert!(a.items.iter().find(|i| i.label == "com.e").unwrap().risk.is_some());
-        assert!(update_launch(&mut a, &next, 30, &mut signer, &mut |_| None).is_empty());
+        assert!(update_launch(&mut a, &next, 30, &mut signer).is_empty());
         // Removing and re-adding a known item isn't new.
-        assert!(update_launch(&mut a, &base, 40, &mut signer, &mut |_| None).is_empty());
-        assert!(update_launch(&mut a, &next, 50, &mut signer, &mut |_| None).is_empty());
-    }
-
-    /// Runs one scan with every file signed as `signed` and stamped `t`.
-    fn look(a: &mut LaunchAudit, items: &[ScannedItem], now: u64, signed: Option<bool>, t: u64) -> Vec<AlertDraft> {
-        update_launch(a, items, now, &mut |_| signed, &mut |_| Some(FileStamp { size: 1, mtime_ms: t })).iter().map(launch_alert).collect()
-    }
-
-    #[test]
-    fn a_swapped_program_or_arguments_alerts() {
-        let mut a = LaunchAudit::default();
-        let mut it = item("com.a", "/Applications/A.app/a");
-        assert!(look(&mut a, &[it.clone()], 1, Some(true), 1).is_empty());
-        it.parsed.program = Some("/Applications/B.app/b".into());
-        let d = look(&mut a, &[it.clone()], 2, Some(true), 1);
-        assert_eq!((d.len(), d[0].severity, d[0].title.as_str()), (1, Severity::Medium, "Startup item changed: com.a"));
-        assert!(d[0].detail.contains("used to run /Applications/A.app/a and now runs /Applications/B.app/b"));
-        assert_ne!(d[0].key, it.path);
-        assert_eq!((a.items[0].changed, a.items[0].new), (Some(2), false));
-        assert!(look(&mut a, &[it.clone()], 3, Some(true), 1).is_empty());
-        // Same program, other arguments, now in a risky place.
-        it.parsed.args = vec!["-c".into(), "/tmp/x.sh".into()];
-        let d = look(&mut a, &[it.clone()], 4, Some(true), 1);
-        assert_eq!((d.len(), d[0].severity), (1, Severity::High));
-        assert!(d[0].detail.contains("now runs /Applications/B.app/b -c /tmp/x.sh"));
-    }
-
-    #[test]
-    fn a_known_name_somewhere_else_is_new() {
-        let mut a = LaunchAudit::default();
-        let first = item("com.a", "/Applications/A.app/a");
-        look(&mut a, &[first.clone()], 1, None, 1);
-        let mut copy = first.clone();
-        copy.path = "/Library/LaunchDaemons/com.a.plist".into();
-        copy.scope = "system services";
-        let d = look(&mut a, &[first.clone(), copy.clone()], 2, None, 1);
-        assert_eq!((d.len(), d[0].key.as_str()), (1, copy.path.as_str()));
-        assert!(d[0].detail.contains("already uses this name"));
-        assert!(look(&mut a, &[first, copy], 3, None, 1).is_empty());
-    }
-
-    #[test]
-    fn an_ordinary_update_is_quiet_and_a_broken_signature_is_not() {
-        let mut a = LaunchAudit::default();
-        let it = [item("com.a", "/Applications/A.app/a")];
-        look(&mut a, &it, 1, Some(true), 1);
-        assert!(look(&mut a, &it, 2, Some(true), 2).is_empty());
-        // Caught half way through an update: fine at the next look.
-        assert!(look(&mut a, &it, 3, Some(false), 3).is_empty());
-        assert!(look(&mut a, &it, 4, Some(true), 4).is_empty());
-        // Still broken at the second look: reported, once.
-        assert!(look(&mut a, &it, 5, Some(false), 5).is_empty());
-        let d = look(&mut a, &it, 6, Some(false), 5);
-        assert_eq!((d.len(), d[0].severity, d[0].title.as_str()), (1, Severity::High, "Startup program replaced: com.a"));
-        assert!(d[0].detail.contains("invalid code signature"));
-        assert!(look(&mut a, &it, 7, Some(false), 5).is_empty());
-        assert!(look(&mut a, &it, 8, Some(false), 6).is_empty());
-        // Repaired: no longer flagged.
-        assert!(look(&mut a, &it, 9, Some(true), 7).is_empty());
-        assert_eq!(a.items[0].risk, None);
-        // One that never had a signature didn't lose it. Windows and Linux can't tell.
-        for signed in [Some(false), None] {
-            let mut a = LaunchAudit::default();
-            for t in 1..5 {
-                assert!(look(&mut a, &it, t, signed, t).is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn a_replaced_file_alerts_where_anyone_can_write() {
-        let mut a = LaunchAudit::default();
-        let mut sh = item("com.sh", "/bin/sh");
-        sh.parsed.args = vec!["/Users/Shared/run.sh".into()];
-        // A file dropped straight into the Windows Startup folder.
-        let mut bat = item("x.bat", r"C:\Startup\x.bat");
-        bat.path = r"C:\Startup\x.bat".into();
-        let all = [sh, bat, item("com.a", "/Applications/A.app/a")];
-        look(&mut a, &all, 1, None, 1);
-        let d = look(&mut a, &all, 2, None, 2);
-        assert_eq!(d.iter().map(|d| d.severity).collect::<Vec<_>>(), [Severity::High, Severity::Medium]);
-        assert!(d[0].detail.contains("/Users/Shared/run.sh, was replaced"));
-        assert!(d[1].detail.contains("the startup item itself"));
-        // Missing for a while and back unchanged: nothing.
-        assert!(update_launch(&mut a, &all, 3, &mut |_| None, &mut |_| None).is_empty());
-        assert!(look(&mut a, &all, 4, None, 2).is_empty());
-    }
-
-    #[test]
-    fn upgrading_from_names_only_is_quiet() {
-        let old = r#"{"baseline_at":10,"known":{"com.a":{"first_seen":10,"new":false,"signed":null},"com.b":{"first_seen":20,"new":true,"signed":false}},
-            "items":[{"label":"com.a","path":"/x/com.a.plist","program":"/Applications/A.app/a","run_at_load":true,"scope":"s","new":false,"first_seen":10,"risk":null}],"scanned_at":30}"#;
-        let mut a: LaunchAudit = serde_json::from_str(old).unwrap();
-        // A scan that found nothing may have failed, so the names are kept.
-        assert!(look(&mut a, &[], 35, Some(false), 1).is_empty());
-        let base = [item("com.a", "/Applications/A.app/a"), item("com.b", "/Applications/B.app/b")];
-        assert!(look(&mut a, &base, 40, Some(false), 1).is_empty());
-        assert_eq!((a.items[0].first_seen, a.items[0].new, a.items[0].risk.is_some()), (10, false, false));
-        assert_eq!((a.items[1].first_seen, a.items[1].new, a.items[1].risk.is_some()), (20, true, true));
-        // From here on it watches the program too, also after a restart.
-        let mut a: LaunchAudit = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
-        assert!(a.known.is_empty());
-        assert!(look(&mut a, &base, 50, Some(false), 1).is_empty());
-        let swapped = [item("com.a", "/Applications/Evil.app/a"), base[1].clone()];
-        assert_eq!(look(&mut a, &swapped, 60, Some(true), 1).len(), 1);
-        // An item that really is new during the upgrade still alerts.
-        let mut a: LaunchAudit = serde_json::from_str(old).unwrap();
-        assert_eq!(look(&mut a, &[base[0].clone(), item("com.c", "/Applications/C.app/c")], 40, Some(true), 1).len(), 1);
-    }
-
-    #[test]
-    fn picks_the_file_to_watch() {
-        let f = |program: &str, args: &[&str]| watched_file(&parsed("a", program, args));
-        assert_eq!(f("/usr/bin/tool", &["--log", "/tmp/tool.log"]).as_deref(), Some("/usr/bin/tool"));
-        assert_eq!(f("/usr/bin/python3.11", &["-u", "/opt/x.py"]).as_deref(), Some("/opt/x.py"));
-        assert_eq!(f("/bin/bash", &["-c", "sleep 1"]).as_deref(), Some("/bin/bash"));
-        assert_eq!(f(r"C:\Windows\System32\cmd.exe", &["/c", r"C:\x\run.bat"]).as_deref(), Some(r"C:\x\run.bat"));
-        assert_eq!(f("discord", &[]), None);
-        let var = |n: &str| (n == "APPDATA").then(|| r"C:\Users\me\AppData\Roaming".to_string());
-        assert_eq!(expand_vars(r"%APPDATA%\x.exe", &var), r"C:\Users\me\AppData\Roaming\x.exe");
-        assert_eq!(expand_vars(r"%NOPE%\x.exe", &var), r"%NOPE%\x.exe");
-        assert_eq!(expand_vars("/opt/50%/a", &var), "/opt/50%/a");
-        let dir = temp_dir("stamp");
-        let p = dir.join("prog");
-        std::fs::write(&p, "one").unwrap();
-        let one = file_stamp(p.to_str().unwrap()).unwrap();
-        std::fs::write(&p, "three").unwrap();
-        assert_ne!(file_stamp(p.to_str().unwrap()), Some(one));
-        assert_eq!(file_stamp(dir.join("gone").to_str().unwrap()), None);
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(update_launch(&mut a, &base, 40, &mut signer).is_empty());
+        assert!(update_launch(&mut a, &next, 50, &mut signer).is_empty());
     }
 
     fn temp_dir(name: &str) -> PathBuf {

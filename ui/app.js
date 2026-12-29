@@ -12,7 +12,6 @@ const state = {
   alerts: [],
   capture: { state: "stopped" },
   feeds: null,
-  blocked: null, // what this computer blocks (see block.js)
   traffic: null,
   dns: [],
   scanning: false,
@@ -27,17 +26,9 @@ const state = {
   alertFilter: "open",
   alertSev: "all",
   dnsMode: "log",
-  alertRoutine: false, // also list joins, leaves, summaries and recoveries
-  groupsOpen: new Set(), // alert groups showing every occurrence
-  mutes: [],
-  risks: {}, // MAC → { score, level, reasons } from the backend
-  allOutages: false, // Connection: list every outage, not just the last few
-  auditAllPorts: false, // Audit: also list apps that have stopped listening
-  setTab: "general", // section shown in Settings
   drawerMac: null,
   drawerSig: "",
   portChecks: new Set(),
-  removed: [], // how many devices each undoable removal took, newest last
   // Network-wide monitors (see network.js)
   settings: null,
   router: null,
@@ -48,7 +39,6 @@ const state = {
   healthSupported: true,
   outage: null,
   outages: [],
-  dnsDown: null, // since when names can't be looked up although the internet works
   wifi: null,
   firewall: null,
   publicInfo: null,
@@ -73,10 +63,6 @@ const state = {
   location: null, // { status, last_read } of Location Services permission, never a position
   locate: null, // the Bluetooth device being located
   tlFilter: "all",
-  tlDays: 3, // days shown on the Activity page
-  secFilter: "open",
-  secPick: null, // the check open in the Security page's right half
-  auditTab: "ports",
   histRange: "24h",
   historyData: [],
   historyLoaded: 0,
@@ -215,77 +201,24 @@ function serviceLabels(d) {
   return [...new Set(d.services.filter((s) => !HIDDEN_SERVICES.has(s)).map((s) => SERVICE_LABEL[s] || s))];
 }
 
-// Types the user can pick in the details panel (the backend's `KINDS`).
-const KIND_LABEL = {
-  computer: "Computer", phone: "Phone / tablet", media: "TV / streaming", speaker: "Speaker", camera: "Camera",
-  home: "Smart home", printer: "Printer", storage: "Storage", device: "Other device",
-};
-
-// Text as separate words with a space on both sides, so "Carlos" can't match
-// "arlo". Joined names are split too: "LivingRoomTV" → living room tv,
-// "iPhone15" → iphone 15.
-function asWords(...parts) {
-  const s = parts.filter(Boolean).join(" ");
-  const digits = s.replace(/([a-z])(\d)/gi, "$1 $2");
-  const camel = digits.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
-  return ` ${[s, digits, camel].join(" ").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ")} `;
-}
-const wordTest = (alts) => { const re = new RegExp(` (?:${alts}) `); return (text) => re.test(text); };
-const KIND_WORDS = {
-  applePhone: wordTest("\\S*iphone|\\S*ipad|ipod"),
-  mac: wordTest("\\S*macbook\\S*|imac|mac ?mini|mac ?studio|mac ?pro|mbp"),
-  camera: wordTest("\\S*camera|ipcam|webcam|cctv|wyze ?cam|eufy ?cam|hikvision|dahua|reolink|amcrest"),
-  media: wordTest("\\S*tv|roku|chromecast"),
-  speaker: wordTest("speakers?|soundbar|homepod|sonos"),
-  printer: wordTest("printer"),
-  phone: wordTest("android|pixel|galaxy|phone|smartphone"),
-  computer: wordTest("\\S*desktop|\\S*laptop|pc|raspberry"),
-  storage: wordTest("synology|qnap|nas|western digital"),
-  // Brands that are also people's names or everyday words, so they come last.
-  cameraBrand: wordTest("arlo|axis"),
-  speakerBrand: wordTest("echo"),
-  homeBrand: wordTest("home ?assistant|espressif|tuya|shelly|nest|ring|hue|philips|ecobee|wyze"),
-};
-
-// Device type as [icon, name]: the user's own choice, or the best guess.
 function deviceKind(d) {
+  const has = (s) => d.services.includes(s);
+  const ports = d.open_ports || [];
+  const banners = Object.values(d.port_banners || {}).join(" ");
+  const text = `${d.label || ""} ${d.friendly_name || ""} ${d.vendor || ""} ${d.model || ""} ${d.hostname || ""} ${banners}`.toLowerCase();
   if (d.is_gateway) return ["router", "Router"];
   if (d.is_self) return ["computer", "This computer"];
-  if (KIND_LABEL[d.kind]) return [d.kind, KIND_LABEL[d.kind]];
-  return guessKind(d);
-}
-
-function guessKind(d) {
-  const has = (...names) => names.some((s) => d.services.includes(s));
-  const ports = d.open_ports || [];
-  const banners = Object.values(d.port_banners || {});
-  const name = asWords(d.label, d.friendly_name, d.model, d.hostname);
-  // Cameras, speakers and smart-home gadgets don't use private addresses, so
-  // on one of those a word like "Arlo" is more likely someone's name.
-  const isPrivate = isRandomMac(d.mac) && !d.vendor;
-  const maker = asWords(d.vendor, d.model, ...banners, ...(isPrivate ? [] : [d.label, d.friendly_name, d.hostname]));
-  const K = KIND_WORDS;
-  // What the device plainly is, by its own name.
-  if (K.applePhone(name)) return ["phone", KIND_LABEL.phone];
-  if (K.mac(name)) return ["computer", KIND_LABEL.computer];
-  // What it offers on the network.
-  if (has("ipp", "ipps", "printer", "pdl-datastream")) return ["printer", KIND_LABEL.printer];
-  if (ports.includes(554) || ports.includes(37777) || K.camera(name) || K.camera(maker)) return ["camera", KIND_LABEL.camera];
-  // TVs offer audio services too, so look for a TV before a speaker.
-  const speaker = K.speaker(name) || K.speaker(maker);
-  if (has("googlecast", "amzn-wplay", "androidtvremote2", "mediaremotetv") || (!speaker && (K.media(name) || K.media(maker)))) return ["media", KIND_LABEL.media];
-  if (speaker || has("sonos", "raop", "spotify-connect")) return ["speaker", KIND_LABEL.speaker];
-  if (has("hap", "matter") || ports.includes(8123)) return ["home", KIND_LABEL.home];
-  // Other words for a kind of device, then makers.
-  if (K.printer(name)) return ["printer", KIND_LABEL.printer];
-  if (K.storage(name) || K.storage(maker)) return ["storage", KIND_LABEL.storage];
-  if (K.phone(name) || has("remotepairing", "apple-mobdev2")) return ["phone", KIND_LABEL.phone];
-  if (K.computer(name)) return ["computer", KIND_LABEL.computer];
-  if (K.cameraBrand(maker)) return ["camera", KIND_LABEL.camera];
-  if (K.speakerBrand(maker)) return ["speaker", KIND_LABEL.speaker];
-  if (K.homeBrand(maker)) return ["home", KIND_LABEL.home];
-  if (has("smb", "ssh", "rfb", "companion-link") || K.computer(maker)) return ["computer", KIND_LABEL.computer];
-  if (isPrivate) return ["phone", "Phone / laptop"];
+  if (has("ipp") || has("ipps") || has("printer") || has("pdl-datastream")) return ["printer", "Printer"];
+  if (ports.includes(554) || ports.includes(37777) || /hikvision|dahua|reolink|amcrest|axis|ipcam|camera|wyze ?cam|eufy ?cam|arlo/.test(text)) return ["camera", "Camera"];
+  if (has("googlecast") || has("amzn-wplay") || has("androidtvremote2") || has("mediaremotetv") || /tv|roku|chromecast|fire ?tv/.test(text)) return ["media", "TV / streaming"];
+  if (has("sonos") || has("raop") || has("spotify-connect") || /sonos|speaker|homepod|echo/.test(text)) return ["speaker", "Speaker"];
+  if (has("hap") || has("matter") || ports.includes(8123) || /home assistant|espressif|tuya|shelly|nest|ring|hue|philips|ecobee|wyze/.test(text)) return ["home", "Smart home"];
+  if (/synology|qnap|nas|western digital/.test(text)) return ["storage", "Storage"];
+  if (/macbook|imac|mac mini|mac studio|desktop|laptop/.test(text)) return ["computer", "Computer"];
+  if (has("remotepairing") || has("apple-mobdev2") || /iphone|ipad|android|pixel|galaxy|phone/.test(text)) return ["phone", "Phone / tablet"];
+  if (has("smb") || has("ssh") || has("rfb") || has("companion-link") || /macbook|imac|desktop|laptop|pc|raspberry/.test(text))
+    return ["computer", "Computer"];
+  if (isRandomMac(d.mac) && !d.vendor) return ["phone", "Phone / laptop"];
   return ["device", "Device"];
 }
 
@@ -296,7 +229,7 @@ function osGuess(d) {
   const has = (s) => d.services.includes(s);
   const banners = Object.values(d.port_banners || {}).join(" ").toLowerCase();
   const text = `${d.model || ""} ${d.hostname || ""} ${d.friendly_name || ""}`.toLowerCase();
-  if (d.is_self) return [OS_NAME, "this computer"];
+  if (d.is_self && /Mac/.test(navigator.userAgent)) return ["macOS", "this computer"];
   if (v.startsWith("msft")) return ["Windows", "DHCP"];
   if (v.startsWith("android-dhcp")) return [`Android ${v.split("-")[2] || ""}`.trim(), "DHCP"];
   if (/iphone|ipad/.test(text) || has("remotepairing") || has("apple-mobdev2")) return ["iOS / iPadOS", "advertised services"];
@@ -341,30 +274,32 @@ function deviceSubtitle(d) {
 
 // ------------------------------------------------------------------ chrome
 
-// The sidebar's sections and the pages in each; ⌘1–⌘7 open a section.
+// Top navigation sections and the pages (sub-tabs) inside each.
 const NAV = {
   overview: ["overview"],
   activity: ["timeline"],
   devices: ["devices", "map"],
-  network: ["network", "usage", "wifi", "history", "tools"],
+  network: ["network", "wifi", "history"],
   bluetooth: ["bluetooth"],
   traffic: ["traffic", "connections"],
-  security: ["security", "alerts", "audit"],
+  security: ["security", "audit", "alerts"],
   settings: ["settings"],
 };
 const VIEW_TITLES = {
   overview: "Overview", timeline: "Activity", devices: "Devices", map: "Network map", network: "Connection",
-  usage: "Data usage", tools: "Tools", wifi: "Wi-Fi channels", history: "History", bluetooth: "Bluetooth and nearby", traffic: "Traffic",
-  connections: "Open connections", security: "Security", audit: "Audits", alerts: "Alert history", settings: "Settings",
+  wifi: "Wi-Fi analyzer", history: "History", bluetooth: "Bluetooth and nearby", traffic: "Traffic",
+  connections: "Connections", security: "Security checkup", audit: "Security audits", alerts: "Alerts", settings: "Settings",
+};
+const TAB_LABELS = {
+  devices: "All devices", map: "Network map", network: "Connection", wifi: "Wi-Fi analyzer", history: "History",
+  traffic: "Traffic", connections: "Connections", security: "Checkup", audit: "Audit", alerts: "Alerts",
 };
 const VIEW_SUBS = {
   overview: "Your network at a glance",
   timeline: "Everything that happened on your network in the last 7 days",
   devices: "Every device NetWatch has seen on your network",
   map: "How your devices connect, and which are online now",
-  network: "Your internet connection, router and Wi-Fi",
-  usage: "How much data your whole network uses, and when",
-  tools: "Watch a host, trace a route, and test your DNS and VPN",
+  network: "Your router, internet connection, Wi-Fi and the tools to test them",
   wifi: "Nearby Wi-Fi networks by channel, and the least crowded channel for your router",
   history: "Latency, packet loss, outages and throughput over time",
   bluetooth: "Your Bluetooth devices, what's nearby, and unknown trackers",
@@ -373,31 +308,30 @@ const VIEW_SUBS = {
   security: "What NetWatch can check about your network's security",
   audit: "Weekly port audit, new listening apps and startup items, DNS and Wi-Fi look-alikes, certificates",
   alerts: "Everything NetWatch has flagged",
-  settings: "Alerts, monitoring, threat lists, data and more",
+  settings: "Notifications, data allowance, Bluetooth, threat lists and more",
 };
 const groupOf = (view) => Object.keys(NAV).find((g) => NAV[g].includes(view)) || "overview";
 const lastInGroup = {};
 
 function setView(view) {
-  const leaving = document.activeElement?.closest(".view");
   state.view = view;
-  lastInGroup[groupOf(view)] = view;
-  document.querySelectorAll(".nav-item").forEach((b) => {
-    const on = b.dataset.view === view;
-    b.classList.toggle("active", on);
-    if (on) { b.setAttribute("aria-current", "page"); b.scrollIntoView({ block: "nearest" }); } else b.removeAttribute("aria-current");
-  });
+  const group = groupOf(view);
+  lastInGroup[group] = view;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.group === group));
   document.querySelectorAll(".view").forEach((v) => (v.hidden = v.id !== `view-${view}`));
   $("#view-title").textContent = VIEW_TITLES[view];
-  // The link that led here is gone with its page.
-  if (leaving?.hidden) $("#view-title").focus({ preventScroll: true });
   $("#view-sub").textContent = VIEW_SUBS[view] || "";
+  const tabs = NAV[group];
+  const sub = $("#subnav");
+  sub.hidden = tabs.length < 2;
+  sub.innerHTML = tabs.length < 2 ? "" : tabs.map((v) =>
+    `<button class="subnav-item ${v === view ? "active" : ""}" data-view="${v}">${esc(TAB_LABELS[v] || VIEW_TITLES[v])}<span class="count" id="tab-count-${v}"></span></button>`).join("");
   $("main").scrollTop = 0;
   hideTip();
   if (view === "connections") refreshConnections();
-  if (view === "settings") { loadCustomList(); loadLoginStatus(); }
-  if (view === "security" || view === "overview") refreshListeners();
-  if (view === "tools") invoke("vpn_status").then((v) => { state.vpn = v; if (state.view === "tools") render(); }).catch(() => {});
+  if (view === "settings") loadCustomList();
+  if (view === "security") refreshListeners();
+  if (view === "network") invoke("vpn_status").then((v) => { state.vpn = v; if (state.view === "network") render(); }).catch(() => {});
   if (view === "history") state.historyLoaded = 0;
   if (view !== "bluetooth") { closeLocate(); closeBtDrawer(); }
   render();
@@ -408,35 +342,40 @@ const openAlerts = () => state.alerts.filter((a) => !a.acknowledged && a.severit
 
 function renderChrome() {
   const n = state.net;
-  section("#net-summary").innerHTML = n
-    ? `${state.wifi?.current?.ssid ? `<b class="truncate">${esc(state.wifi.current.ssid)}</b>` : ""}<span title="This computer's address, on ${esc(n.interface)}">${esc(n.ip)}</span><span title="Your router's address">Router ${esc(n.gateway_ip || "unknown")}</span>`
-    : "Not connected";
+  $("#net-summary").innerHTML = n
+    ? `<span class="dot ${state.outage ? "bad" : "good"}"></span><b>${esc(n.interface)}</b> ${esc(n.ip)} <span class="sep">·</span> Router ${esc(n.gateway_ip || "unknown")}`
+    : '<span class="dot off"></span>Not connected';
 
   const online = state.devices.filter(isOnline).length;
   $("#nav-devices").textContent = state.devices.length ? `${online}` : "";
-  section("#nav-network").innerHTML = state.outage ? '<span class="dot bad" title="Connection down"></span>'
-    : dnsDown() ? '<span class="dot bad" title="DNS isn\'t working"></span>' : "";
+  $("#nav-network").innerHTML = state.outage ? '<span class="dot bad" title="Connection down"></span>' : "";
   const suspects = (state.bt?.nearby || []).filter(isSuspectTracker).length;
   $("#nav-bluetooth").textContent = suspects || "";
-  // The Security badge counts the problems its page lists.
-  $("#nav-security").textContent = securityItems().filter((i) => i.tone === "bad" || i.tone === "warn").length || "";
+  // The Security badge counts problems found plus open alerts.
+  const problems = securityChecks().filter((c) => c.status === "bad").length;
+  const open = openAlerts().length;
+  $("#nav-security").textContent = problems + open || "";
+  const tabCount = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v || ""; };
+  tabCount("tab-count-alerts", open);
+  tabCount("tab-count-security", problems);
+  tabCount("tab-count-devices", state.devices.length);
 
   const c = state.capture;
   const pill = {
-    running: ["good", "Monitoring"],
+    running: ["good", `Monitoring ${c.interface || ""}`],
     stopped: ["off", "Capture off"],
     needs_permission: ["warn", "Capture needs access"],
     unavailable: ["warn", "Capture unavailable"],
     error: ["bad", "Capture error"],
   }[c.state] || ["off", c.state];
-  section("#capture-pill").innerHTML = `<span class="dot ${pill[0]}"></span>${esc(pill[1])}`;
+  $("#capture-pill").innerHTML = `<span class="dot ${pill[0]}"></span>${esc(pill[1])}`;
 
   const banner = $("#capture-banner");
   if (c.state === "needs_permission" || c.state === "unavailable" || c.state === "error") {
     const canGrant = c.state === "needs_permission";
     banner.hidden = false;
-    section(banner).innerHTML = `<div class="grow"><b>Traffic monitoring is off.</b> ${esc(c.message || "")}
-      ${c.state === "error" ? "NetWatch keeps trying to restart it. " : ""}Device discovery, the Connection page and connection checks still work.</div>
+    banner.innerHTML = `<div class="grow"><b>Traffic monitoring is off.</b> ${esc(c.message || "")}
+      Device discovery, the Network page and connection checks still work.</div>
       ${canGrant ? '<button class="btn primary" data-action="grant">Grant access</button>' : '<button class="btn" data-action="start-capture">Retry</button>'}`;
   } else {
     banner.hidden = true;
@@ -638,10 +577,10 @@ function renderThroughput(el, legendEl, titleEl, { preferHousehold }) {
     ? state.wan.map((w) => ({ ts: w.ts, rx: w.rx_bps, tx: w.tx_bps }))
     : state.history;
   const last = src[src.length - 1];
-  if (titleEl) section(titleEl).innerHTML = household
+  if (titleEl) titleEl.innerHTML = household
     ? 'Throughput <span class="muted">· whole network, from your router</span>'
     : 'Throughput <span class="muted">· this computer</span>';
-  section(legendEl).innerHTML = legend([
+  legendEl.innerHTML = legend([
     { cls: "s1", label: "Download", value: fmtBits(last?.rx || 0) },
     { cls: "s2", label: "Upload", value: fmtBits(last?.tx || 0) },
   ]);
@@ -666,13 +605,11 @@ function renderThroughput(el, legendEl, titleEl, { preferHousehold }) {
 function renderOverview() {
   const online = state.devices.filter(isOnline);
   const untrusted = state.devices.filter((d) => !d.trusted);
-  const open = openGroups();
+  const open = openAlerts();
   const bySev = (s) => open.filter((a) => a.severity === s).length;
   const h = state.health[state.health.length - 1];
   const inet = state.outage
     ? { value: state.outage.kind === "router" ? "No router" : "Down", sub: `since ${hhmm(state.outage.start)}`, bad: true }
-    : dnsDown()
-      ? { value: "DNS down", sub: `since ${hhmm(dnsDown())}`, bad: true }
     : h
       ? { value: h.internet_ms != null ? fmtMs(h.internet_ms) : "No reply", sub: `latency · router ${fmtMs(h.gateway_ms)}` }
       : { value: "—", sub: "Checking…" };
@@ -680,22 +617,34 @@ function renderOverview() {
   const fc = forecastInfo();
   // The forecast sentence when there is one (the cycle summary stays in its tooltip).
   const dataSub = fc?.f.projected != null
-    ? `<span class="dot ${fc.level}"></span><span>${esc(fc.text)}${fc.level === "bad" ? ` · ${esc(fc.delta)}` : ""}</span>`
+    ? `<span class="dot ${fc.level}"></span> ${esc(fc.text)}${fc.level === "bad" ? ` · ${esc(fc.delta)}` : ""}`
     : esc(cycleSummary());
-  section("#tiles").innerHTML = `
+  $("#tiles").innerHTML = `
     <div class="tile click" data-goto="devices"><div class="label">Devices online</div>${tileIcon("devices")}<div class="value">${online.length}</div>
       <div class="sub">${state.devices.length} seen · ${untrusted.length} untrusted</div></div>
-    <div class="tile click" data-goto="security"><div class="label">Open alerts</div>${tileIcon("alerts", open.some((a) => a.severity === "high") ? "red" : open.length ? "amber" : "green")}<div class="value">${open.length}</div>
+    <div class="tile click" data-goto="alerts"><div class="label">Open alerts</div>${tileIcon("alerts", open.some((a) => a.severity === "high") ? "red" : open.length ? "amber" : "green")}<div class="value">${open.length}</div>
       <div class="sub">${["high", "medium", "low"].map((s) => `<span class="sev-inline">${sevBadge(s)} ${bySev(s)}</span>`).join("")}</div></div>
     <div class="tile click" data-goto="network"><div class="label">Internet</div>${tileIcon("latency", inet.bad ? "red" : "violet")}<div class="value">${inet.bad ? `<span class="dot bad"></span> ` : ""}${esc(inet.value)}</div>
       <div class="sub">${esc(inet.sub)}</div></div>
-    <div class="tile click" data-goto="usage"><div class="label">Data used today</div>${tileIcon("data", "green")}<div class="value">${state.router?.counters ? fmtBytes(today) : "—"}</div>
-      <div class="sub one-line"${fc?.f.projected != null ? ` title="${esc(cycleSummary())}"` : ""}>${state.router?.counters ? dataSub : state.router?.checked ? "Your router doesn't report usage" : "Asking your router…"}</div></div>`;
+    <div class="tile click" data-goto="history"><div class="label">Data used today</div>${tileIcon("data", "green")}<div class="value">${state.router?.counters ? fmtBytes(today) : "—"}</div>
+      <div class="sub"${fc?.f.projected != null ? ` title="${esc(cycleSummary())}"` : ""}>${state.router?.counters ? dataSub : state.router?.checked ? "Your router doesn't report usage" : "Asking your router…"}</div></div>`;
 
   renderThroughput($("#ov-chart"), $("#ov-legend"), $("#ov-chart-title"), { preferHousehold: true });
-  renderAttention();
+  renderScorePanel();
   renderReadiness();
-  renderRecent();
+
+  const recent = [...state.alerts].reverse().slice(0, 6);
+  $("#ov-alerts").innerHTML = recent.length
+    ? recent.map((a) => `<div class="alert-mini">${sevBadge(a.severity)}<span class="title" title="${esc(a.title)}">${esc(a.title)}</span><span class="time">${ago(a.last_ts)}</span></div>`).join("")
+    : `<div class="empty">No alerts. NetWatch is watching for new devices, spoofing, scans and malware lookups.</div>`;
+
+  const newest = [...state.devices].sort((a, b) => b.first_seen - a.first_seen).slice(0, 6);
+  $("#ov-devices").innerHTML = newest.length
+    ? newest.map((d) => `<div class="dev-mini click" data-mac="${esc(d.mac)}">
+          <span class="dot ${presenceDot(d)}" title="${presenceWord(d)}"></span>
+          <div class="grow"><div class="truncate">${esc(deviceName(d))}</div><div class="muted small">${esc(d.ip)} · first seen ${ago(d.first_seen)}</div></div>
+          ${d.trusted ? "" : '<span class="chip warn">Untrusted</span>'}</div>`).join("")
+    : `<div class="empty">${state.scanning ? "Scanning…" : "No devices yet."}</div>`;
 }
 
 function filteredDevices() {
@@ -717,7 +666,7 @@ function renderDevices() {
   if (sel.dataset.sig !== opts) { sel.innerHTML = opts; sel.dataset.sig = opts; }
   sel.value = state.devNet;
   const list = filteredDevices();
-  section("#dev-table tbody").innerHTML = list.map((d) => {
+  $("#dev-table tbody").innerHTML = list.map((d) => {
     const [kind, kindLabel] = deviceKind(d);
     const os = osGuess(d);
     const services = serviceLabels(d);
@@ -738,10 +687,9 @@ function renderDevices() {
       <td><div class="chips">${chips.join("") || '<span class="muted">—</span>'}</div></td>
       <td class="num">${isOnline(d) && !isAsleep(d) && d.rtt_ms != null && !d.is_self ? fmtMs(d.rtt_ms) : '<span class="muted">—</span>'}</td>
       <td title="${esc(fullTime(d.last_seen))}">${isOnline(d) ? "Now" : ago(d.last_seen)}</td>
-      <td><button class="switch" role="switch" aria-checked="${d.trusted}" aria-label="Trust ${esc(deviceName(d))}" data-trust="${esc(d.mac)}"></button></td>
+      <td><button class="switch" role="switch" aria-checked="${d.trusted}" aria-label="Trusted" data-trust="${esc(d.mac)}"></button></td>
     </tr>`;
   }).join("");
-  $("#undo-remove").hidden = !state.removed.length;
   const empty = $("#dev-empty");
   empty.hidden = list.length > 0;
   empty.textContent = state.devices.length ? "No devices match." : state.scanning ? "Scanning your network…" : "No devices found yet. Press Scan network.";
@@ -776,17 +724,18 @@ function renderTraffic() {
   const max = Math.max(1, ...hosts.map((h) => h.bytes_in + h.bytes_out));
   const lanNames = new Map(state.devices.map((d) => [d.ip, deviceName(d)]));
   $("#tr-totals").textContent = t ? `${fmtBytes(t.total_rx)} in · ${fmtBytes(t.total_tx)} out` : "";
-  section("#host-table tbody").innerHTML = hosts.slice(0, 60).map((h) => {
+  $("#host-table tbody").innerHTML = hosts.slice(0, 60).map((h) => {
     const name = h.name || lanNames.get(h.ip);
     const ports = [...h.ports].slice(0, 4).map((p) => PORT_LABEL[p] || p).join(", ");
-    return `<tr data-key="${esc(h.ip)}">
-      <td><div class="truncate" title="${esc(name || h.ip)}">${listedChip(h.name, h.ip, h.flagged)}${esc(name || h.ip)}</div>
+    const blockTarget = !h.lan && !h.flagged ? (h.name || h.ip) : null;
+    return `<tr>
+      <td><div class="truncate" title="${esc(name || h.ip)}">${h.flagged ? '<span class="chip bad">Blocklisted</span> ' : ""}${esc(name || h.ip)}</div>
         <div class="muted small">${name ? esc(h.ip) + " · " : ""}${h.lan ? "Local network" : "Internet"}</div></td>
       <td class="small">${esc(ports)}</td>
       <td class="num">${fmtBytes(h.bytes_in)}</td>
       <td class="num">${fmtBytes(h.bytes_out)}</td>
       <td><div class="share" title="${fmtBytes(h.bytes_in + h.bytes_out)}"><i style="width:${(((h.bytes_in + h.bytes_out) / max) * 100).toFixed(1)}%"></i></div></td>
-      <td class="num">${h.lan ? "" : rowActions({ name: h.name, ip: h.ip, listed: h.flagged })}</td>
+      <td class="num">${blockTarget ? `<button class="btn small row-act" data-block="${esc(blockTarget)}" title="Add to your blocklist">Block</button>` : ""}</td>
     </tr>`;
   }).join("");
   const he = $("#host-empty");
@@ -796,28 +745,24 @@ function renderTraffic() {
 }
 
 function renderApps() {
-  $("#apps-table").hidden = state.apps == null;
-  if (state.apps == null) {
-    $("#apps-totals").textContent = "";
-    $("#apps-empty").hidden = false;
-    $("#apps-empty").textContent = OS === "windows"
-      ? "Windows only shares each app's network use with administrators, so NetWatch can't show it here."
-      : "NetWatch can't read each app's network use on this computer. On Linux it needs the ss tool (package iproute2).";
-    return;
-  }
+  const panel = $("#apps-panel");
+  panel.hidden = state.apps == null;
+  if (state.apps == null) return;
   const apps = state.apps;
+  const max = Math.max(1, ...apps.map((a) => a.bytes_in + a.bytes_out));
   const total = apps.reduce((n, a) => [n[0] + a.bytes_in, n[1] + a.bytes_out], [0, 0]);
   $("#apps-totals").textContent = apps.length ? `${fmtBytes(total[0])} in · ${fmtBytes(total[1])} out since NetWatch started` : "";
-  section("#apps-table tbody").innerHTML = apps.slice(0, 40).map((a) => `<tr data-key="${esc(a.name)}">
-      <td><div class="truncate"><b>${esc(a.name)}</b></div>${a.processes > 1 ? `<div class="muted small nowrap">${a.processes} processes</div>` : ""}</td>
+  $("#apps-table tbody").innerHTML = apps.slice(0, 40).map((a) => `<tr>
+      <td><div class="truncate"><b>${esc(a.name)}</b></div>${a.processes > 1 ? `<div class="muted small">${a.processes} processes</div>` : ""}</td>
       <td class="num">${a.rate_in ? fmtBits(a.rate_in * 8) : '<span class="muted">—</span>'}</td>
       <td class="num">${a.rate_out ? fmtBits(a.rate_out * 8) : '<span class="muted">—</span>'}</td>
       <td class="num">${fmtBytes(a.bytes_in)}</td>
       <td class="num">${fmtBytes(a.bytes_out)}</td>
+      <td><div class="share" title="${fmtBytes(a.bytes_in + a.bytes_out)}"><i style="width:${(((a.bytes_in + a.bytes_out) / max) * 100).toFixed(1)}%"></i></div></td>
     </tr>`).join("");
   const empty = $("#apps-empty");
   empty.hidden = apps.length > 0;
-  empty.textContent = `Measuring… apps appear here once they use the network.${OS === "linux" ? " Only TCP connections are counted." : ""}`;
+  empty.textContent = "Measuring… apps appear here once they use the network.";
 }
 
 // Registrable-ish domain: "a.b.example.co.uk" → "example.co.uk".
@@ -843,26 +788,26 @@ function renderDns() {
     }
     const top = [...counts.entries()].sort((a, b) => b[1].n - a[1].n).slice(0, 60);
     const max = Math.max(1, ...top.map(([, c]) => c.n));
-    section("#dns-list").innerHTML = top.length
-      ? top.map(([k, c]) => `<div class="dns-row top ${c.blocked ? "flag" : ""}" data-key="${esc(k)}">
+    $("#dns-list").innerHTML = top.length
+      ? top.map(([k, c]) => `<div class="dns-row top ${c.blocked ? "flag" : ""}">
           <span class="time num">${c.n}</span>
           <div><div class="name">${c.blocked ? sevBadge("high") + " " : ""}${esc(k)}</div>
           <div class="share"><i style="width:${((c.n / max) * 100).toFixed(1)}%"></i></div></div>
-          <div>${rowActions({ name: k, listed: c.blocked })}</div></div>`).join("")
+          <div>${c.blocked ? "" : `<button class="btn small row-act" data-block="${esc(k)}" title="Add to your blocklist">Block</button>`}</div></div>`).join("")
       : `<div class="empty">${live ? "No lookups yet." : "DNS lookups appear here once capture is running."}</div>`;
     return;
   }
-  section("#dns-list").innerHTML = rows.length
-    ? rows.slice(0, 250).map((d) => `<div class="dns-row ${d.blocked ? "flag" : ""}" data-key="${esc(`${d.ts} ${d.client} ${d.name} ${d.qtype}`)}">
+  $("#dns-list").innerHTML = rows.length
+    ? rows.slice(0, 250).map((d) => `<div class="dns-row ${d.blocked ? "flag" : ""}">
         <span class="time">${clock(d.ts)}</span>
         <div><div class="name">${d.blocked ? sevBadge("high") + " " : ""}${esc(d.name)} ${d.qtype === "SNI" ? '<span class="chip sni" data-tip="Learned from TLS SNI (even when DNS is encrypted)">SNI</span>' : `<span class="muted">${esc(d.qtype)}</span>`}</div>
         <div class="ans">${esc(d.answers.slice(0, 3).join(", ") || "no answer")}</div></div>
-        <div>${rowActions({ name: d.name, listed: d.blocked })}</div></div>`).join("")
+        <div>${d.blocked ? "" : `<button class="btn small row-act" data-block="${esc(d.name)}" title="Add to your blocklist">Block</button>`}</div></div>`).join("")
     : `<div class="empty">${live ? "No lookups yet. (HTTPS destinations learned via TLS SNI also appear here.)" : "DNS lookups appear here once capture is running."}</div>`;
 }
 
 async function refreshConnections() {
-  if (state.view !== "connections" || document.hidden) return;
+  if (state.view !== "connections") return;
   try {
     state.conns = await invoke("list_connections");
     state.connError = "";
@@ -882,16 +827,17 @@ function renderConnections() {
     .filter((c) => !q || [c.process, c.remote_ip, c.remote_name, c.local_ip, String(c.local_port), String(c.remote_port)].some((v) => (v || "").toLowerCase().includes(q)))
     .sort((a, b) => (b.flagged - a.flagged) || (a.process || "~").localeCompare(b.process || "~"));
   $("#conn-count").textContent = `${list.length} shown`;
-  section("#conn-table tbody").innerHTML = list.slice(0, 500).map((c) => {
-    return `<tr data-key="${esc([c.proto, c.pid, c.local_ip, c.local_port, c.remote_ip, c.remote_port].join(" "))}">
-    <td>${c.remote_ip ? listedChip(c.remote_name, c.remote_ip, c.flagged) : ""}<b>${esc(c.process || "unknown")}</b> <span class="muted small">${c.pid ?? ""}</span></td>
+  $("#conn-table tbody").innerHTML = list.slice(0, 500).map((c) => {
+    const blockTarget = c.scope === "internet" && !c.flagged ? (c.remote_name || c.remote_ip) : null;
+    return `<tr>
+    <td>${c.flagged ? '<span class="chip bad">Blocklisted</span> ' : ""}<b>${esc(c.process || "unknown")}</b> <span class="muted small">${c.pid ?? ""}</span></td>
     <td>${c.proto}</td>
     <td class="mono">${esc(c.local_ip)}:${c.local_port}</td>
     <td>${!c.remote_ip ? '<span class="muted">—</span>' : c.remote_name
       ? `<div class="truncate">${esc(c.remote_name)}</div><div class="muted small mono">${esc(c.remote_ip)}:${c.remote_port}</div>`
       : `<span class="mono">${esc(c.remote_ip)}:${c.remote_port}</span>`}</td>
     <td>${esc(c.state)}</td>
-    <td class="num">${c.scope === "internet" ? rowActions({ name: c.remote_name, ip: c.remote_ip, listed: c.flagged }) : ""}</td></tr>`;
+    <td class="num">${blockTarget ? `<button class="btn small row-act" data-block="${esc(blockTarget)}" title="Add to your blocklist">Block</button>` : ""}</td></tr>`;
   }).join("");
   const empty = $("#conn-empty");
   empty.hidden = list.length > 0;
@@ -939,17 +885,19 @@ async function copyText(text) {
 function renderAlerts() {
   const expert = state.settings?.expert_mode === true;
   const q = ($("#alert-search")?.value || "").trim().toLowerCase();
-  const matches = (a) => !q || [a.title, a.detail, a.kind, a.key].some((v) => (v || "").toLowerCase().includes(q));
-  const pool = state.alerts.filter((a) => (state.alertFilter === "all" || !a.acknowledged) && matches(a));
-  const shown = pool.filter((a) => state.alertRoutine || !isRoutine(a));
-  const groups = groupAlerts(shown).filter((g) => state.alertSev === "all" || g.severity === state.alertSev);
-  const hidden = pool.length - shown.length;
-  const none = q || state.alertSev !== "all" ? "No alerts match this filter." : state.alertFilter === "open" ? "No open alerts." : "No alerts recorded.";
-  $("#alert-routine").checked = state.alertRoutine;
-  section("#alert-list").innerHTML = (groups.length
-    ? groups.slice(0, 200).map((g) => alertGroupHtml(g, expert)).join("")
-    : `<div class="panel empty">${none}</div>`)
-    + (hidden ? `<p class="muted small">${hidden} routine ${hidden > 1 ? "entries" : "entry"} hidden, such as devices joining and leaving. They're on the <button class="btn link small" data-goto="timeline">Activity</button> page too.</p>` : "");
+  const list = [...state.alerts]
+    .reverse()
+    .filter((a) => state.alertFilter === "all" || !a.acknowledged)
+    .filter((a) => state.alertSev === "all" || a.severity === state.alertSev)
+    .filter((a) => !q || [a.title, a.detail, a.kind, a.key].some((v) => (v || "").toLowerCase().includes(q)));
+  $("#alert-list").innerHTML = list.length
+    ? list.map((a) => `<div class="alert-card ${a.severity} ${a.acknowledged ? "acked" : ""}">
+        ${sevBadge(a.severity)}
+        <div><div class="title">${esc(a.title)}</div><div class="detail">${esc(a.detail)}</div>
+          <div class="meta" title="${esc(fullTime(a.ts))}">${ago(a.ts)}${a.count > 1 ? ` · seen ${a.count} times, last ${ago(a.last_ts)}` : ""}</div>${expert ? expertHtml(a) : ""}</div>
+        ${a.acknowledged ? '<span class="muted small">Acknowledged</span>' : `<button class="btn small" data-ack="${a.id}">Acknowledge</button>`}
+      </div>`).join("")
+    : `<div class="panel empty">${q || state.alertSev !== "all" ? "No alerts match this filter." : state.alertFilter === "open" ? "No open alerts." : "No alerts recorded."}</div>`;
 }
 
 async function exportIncidentReport() {
@@ -967,26 +915,31 @@ async function exportIncidentReport() {
   });
 }
 
+async function blockEntry(entry) {
+  const added = await call("add_custom_blocklist_entry", { entry });
+  toast({
+    severity: "info",
+    title: added ? `Added ${entry} to your blocklist` : `${entry} is already blocklisted`,
+    detail: added ? "Future lookups or connections matching this entry will raise a High alert." : "Edit your blocklist in Settings to manage entries.",
+  });
+  if (state.view === "settings") loadCustomList();
+}
+
 function renderSettings() {
   const c = state.capture;
   const running = c.state === "running";
-  section("#capture-settings").innerHTML = `
+  $("#capture-settings").innerHTML = `
     <span class="pill">${$("#capture-pill").innerHTML}</span>
     ${running ? '<button class="btn" data-action="stop-capture">Stop capture</button>' : '<button class="btn" data-action="start-capture">Start capture</button>'}
     ${c.state === "needs_permission" ? '<button class="btn primary" data-action="grant">Grant access</button>' : ""}
     ${c.message && !running ? `<div class="hint" style="flex-basis:100%">${esc(c.message)}</div>` : ""}`;
 
   const s = state.settings;
-  document.querySelectorAll("#view-settings [data-set]").forEach((p) => { p.hidden = p.dataset.set !== state.setTab; });
-  segOn($("#set-tabs"), $(`#set-tabs [data-f="${state.setTab}"]`));
-  renderMutes();
-  renderThreatLists();
-  renderBlocked();
   renderLocationStatus();
-  if (s && !document.activeElement?.closest("#prefs, #notify-prefs, #data-plan, #audit-prefs, #export-prefs, #location-prefs")) {
+  if (s && !document.activeElement?.closest("#prefs, #data-plan, #audit-prefs, #export-prefs, #location-prefs")) {
     $("#pref-notify").value = s.notify;
     $("#pref-keep").setAttribute("aria-checked", s.keep_running);
-    $("#pref-login").setAttribute("aria-checked", s.launch_at_login && !state.login?.blocked);
+    $("#pref-login").setAttribute("aria-checked", s.launch_at_login);
     $("#pref-tray-text").value = s.tray_text || "off";
     $("#pref-public").setAttribute("aria-checked", s.public_ip_lookup);
     $("#pref-summary").setAttribute("aria-checked", s.daily_summary);
@@ -1005,7 +958,17 @@ function renderSettings() {
   if (s) $("#show-log").disabled = !s.log_file;
   if (s) $("#speedtest-note").textContent = speedtestNote(s);
 
-  section("#about-facts").innerHTML = `
+  const f = state.feeds;
+  if (f) {
+    $("#feed-facts").innerHTML = `
+      <dt>Malware domains</dt><dd>${f.blocklist.domains.toLocaleString()}</dd>
+      <dt>Botnet server IPs</dt><dd>${f.blocklist.ips.toLocaleString()}</dd>
+      <dt>Last updated</dt><dd>${f.updating ? "Updating…" : f.blocklist.updated ? `${ago(f.blocklist.updated)} (${fullTime(f.blocklist.updated)})` : "Never"}</dd>
+      <dt>Vendor database</dt><dd>${f.vendors ? `${f.vendors.toLocaleString()} manufacturers` : "Not downloaded"}</dd>
+      ${f.error ? `<dt>Last error</dt><dd>${esc(f.error)}</dd>` : ""}`;
+    $("#update-feeds").disabled = f.updating;
+  }
+  $("#about-facts").innerHTML = `
     <dt>Data folder</dt><dd class="mono">${esc(state.dataDir)}</dd>
     <dt>Automatic scans</dt><dd>Every 5 minutes, plus a presence check of known devices every minute</dd>
     <dt>Device counted as online</dt><dd>Answered a ping, a connection check or ARP, or was seen on the network, in the last 5 minutes. Devices that only answer ARP are shown as asleep.</dd>
@@ -1018,17 +981,13 @@ const AUDIT_PREFS = [
   ["#pref-dns-watch", "dns_watch"], ["#pref-twin-watch", "evil_twin_watch"], ["#pref-cert-checks", "cert_checks"],
 ];
 
-for (const [id, text] of Object.entries(TRAY_TEXT)) $(`#${id}`).textContent = text;
-const LOGIN_HINT = $("#login-hint").textContent;
-
 async function savePrefs() {
   const cap = parseFloat($("#pref-cap").value);
   const next = {
     ...state.settings,
     notify: $("#pref-notify").value,
     keep_running: $("#pref-keep").getAttribute("aria-checked") === "true",
-    // Switched off for show in a copy that can't open at login; keep the saved choice.
-    launch_at_login: state.login?.blocked ? state.settings.launch_at_login : $("#pref-login").getAttribute("aria-checked") === "true",
+    launch_at_login: $("#pref-login").getAttribute("aria-checked") === "true",
     tray_text: $("#pref-tray-text").value,
     public_ip_lookup: $("#pref-public").getAttribute("aria-checked") === "true",
     daily_summary: $("#pref-summary").getAttribute("aria-checked") === "true",
@@ -1050,21 +1009,10 @@ async function savePrefs() {
   }
   applyTheme();
   render();
-  loadLoginStatus();
 }
 
 async function loadCustomList() {
   $("#custom-list").value = await invoke("get_custom_blocklist");
-}
-
-// Says so beside "Open at login" when the setting isn't in effect.
-async function loadLoginStatus() {
-  const l = await invoke("get_login_status").catch(() => null);
-  state.login = l;
-  const on = state.settings?.launch_at_login === true && !l?.blocked;
-  $("#pref-login").setAttribute("aria-checked", on);
-  $("#pref-login").disabled = l?.blocked === true;
-  $("#login-hint").textContent = l?.note || LOGIN_HINT;
 }
 
 // ------------------------------------------------------------------ drawer
@@ -1073,13 +1021,12 @@ function openDrawer(mac) {
   closeBtDrawer();
   state.drawerMac = mac;
   state.drawerSig = "";
-  section("#drawer-body").innerHTML = ""; // unsaved typing belongs to the last device
+  $("#drawer").hidden = false;
   renderDrawer();
-  if (state.drawerMac) showPanel($("#drawer"));
 }
 
 function closeDrawer() {
-  hidePanel($("#drawer"));
+  $("#drawer").hidden = true;
   state.drawerMac = null;
 }
 
@@ -1123,9 +1070,10 @@ function renderDrawer() {
   if (!d) { closeDrawer(); return; }
   const checking = state.portChecks.has(d.mac);
   // Only rebuild when something shown changed (or a minute passed, for "x ago").
-  const sig = JSON.stringify(d) + checking + deviceBlockHtml(d) + JSON.stringify(pings.get(d.mac) || null) + Math.floor(Date.now() / 60000);
+  const sig = JSON.stringify(d) + checking + JSON.stringify(pings.get(d.mac) || null) + Math.floor(Date.now() / 60000);
   if (sig === state.drawerSig) return;
   state.drawerSig = sig;
+  const [, kindLabel] = deviceKind(d);
   const os = osGuess(d);
   $("#drawer-title").textContent = deviceName(d);
   const ports = d.open_ports;
@@ -1145,12 +1093,15 @@ function renderDrawer() {
         : '<span class="muted">None of the common ports are open.</span>';
   const fact = (k, v) => (v ? `<dt>${k}</dt><dd>${v}</dd>` : "");
   // Don't rebuild while the user is typing in one of the drawer's fields.
-  const typing = ["notes-input", "tags-input", "merge-with", "kind-select"].includes(document.activeElement?.id);
+  const typing = ["notes-input", "tags-input", "merge-with"].includes(document.activeElement?.id);
   if (typing) { state.drawerSig = ""; return; }
+  // Keep focus and typing intact if the user is editing the name.
+  const editing = document.activeElement?.id === "label-input";
+  const body = $("#drawer-body");
   const html = `
     <div>
       <h3>Name</h3>
-      <div class="row"><input type="text" id="label-input" aria-label="Device name" placeholder="${esc(deviceName(d))}" value="${esc(d.label || "")}"><button class="btn" data-action="save-label">Save</button></div>
+      <div class="row"><input type="text" id="label-input" placeholder="${esc(deviceName(d))}" value="${esc(d.label || "")}"><button class="btn" data-action="save-label">Save</button></div>
     </div>
     <div>
       <h3>Presence</h3>
@@ -1162,11 +1113,11 @@ function renderDrawer() {
     <div>
       <h3>Identity</h3>
       <dl class="facts">
-        ${fact("Type", kindPicker(d))}
+        ${fact("Type", esc(kindLabel))}
         ${fact("Operating system", os ? `${esc(os[0])} <span class="muted small">· from ${esc(os[1])}</span>` : "")}
         ${fact("IP address", `<span class="mono">${esc(d.ip)}</span> <button class="btn link small" data-copy="${esc(d.ip)}" title="Copy IP address">Copy</button>`)}
         ${fact("MAC address", `<span class="mono">${esc(d.mac)}</span> <button class="btn link small" data-copy="${esc(d.mac)}" title="Copy MAC address">Copy</button>${isRandomMac(d.mac) ? '<div class="muted small">Randomized for privacy, so the vendor is hidden</div>' : ""}`)}
-        ${fact("Also seen as", (d.aliases || []).length ? `${d.aliases.map((m) => `<div><span class="mono">${esc(m)}</span> <button class="btn link small" data-split="${esc(m)}">Not the same device</button></div>`).join("")}<div class="muted small">Other addresses of this device, merged into one entry</div>` : "")}
+        ${fact("Also seen as", (d.aliases || []).length ? `${d.aliases.map((m) => `<span class="mono">${esc(m)}</span>`).join("<br>")}<div class="muted small">Earlier private addresses of this device, merged into one entry</div>` : "")}
         ${fact("Network", d.is_self ? "" : d.network ? `${esc(networkName(d.network))}${d.network === currentNetwork() ? ' <span class="muted small">· connected now</span>' : ""}` : "")}
         ${fact("Vendor", esc(d.vendor))}
         ${fact("Hostname", esc(d.hostname))}
@@ -1204,8 +1155,8 @@ function renderDrawer() {
     </div>
     <div>
       <h3>Notes and tags</h3>
-      <input type="text" id="tags-input" aria-label="Tags" placeholder="Tags, separated by commas (e.g. kids, smart home)" value="${esc((d.tags || []).join(", "))}">
-      <textarea id="notes-input" aria-label="Notes" rows="3" placeholder="Notes: where it is, who owns it…" style="margin-top:8px;font-family:inherit">${esc(d.notes || "")}</textarea>
+      <input type="text" id="tags-input" placeholder="Tags, separated by commas (e.g. kids, smart home)" value="${esc((d.tags || []).join(", "))}">
+      <textarea id="notes-input" rows="3" placeholder="Notes: where it is, who owns it…" style="margin-top:8px;font-family:inherit">${esc(d.notes || "")}</textarea>
       <div class="row" style="margin-top:8px"><button class="btn" data-action="save-meta">Save notes</button></div>
     </div>
     ${d.is_self ? "" : `<div>
@@ -1215,14 +1166,22 @@ function renderDrawer() {
     </div>`}
     <div>
       <h3>Trust</h3>
-      <div class="row"><button class="switch" role="switch" aria-checked="${d.trusted}" aria-label="Trusted" data-trust="${esc(d.mac)}"></button>
+      <div class="row"><button class="switch" role="switch" aria-checked="${d.trusted}" data-trust="${esc(d.mac)}"></button>
       <span>${d.trusted ? "Trusted — you recognize this device" : "Not trusted yet"}</span></div>
     </div>
-    ${deviceBlockHtml(d)}
     ${mergeHtml(d)}
     ${d.is_self || d.is_gateway ? "" : `<div><button class="btn danger-ghost" data-action="forget">Forget device</button>
       <p class="muted small" style="margin-top:6px">It reappears (and alerts as new) if it shows up again.</p></div>`}`;
-  section("#drawer-body").innerHTML = html;
+  if (editing) {
+    // Re-render everything except the name field.
+    const value = $("#label-input").value;
+    body.innerHTML = html;
+    const input = $("#label-input");
+    input.value = value;
+    input.focus();
+  } else {
+    body.innerHTML = html;
+  }
 }
 
 // ------------------------------------------------------------------ toasts
@@ -1230,19 +1189,15 @@ function renderDrawer() {
 function toast(a) {
   const el = document.createElement("div");
   el.className = "toast";
-  el.tabIndex = 0;
-  el.setAttribute("role", "button");
   el.innerHTML = `${ICONS[a.severity] ? `<span class="sev ${a.severity}">${ICONS[a.severity]}</span>` : ""}<div class="title">${esc(a.title)}</div>
-    <div class="sub">${a.long ? esc(a.detail) : `${esc(a.detail).slice(0, 160)}${a.detail.length > 160 ? "…" : ""}`}</div>`;
+    <div class="sub">${esc(a.detail).slice(0, 160)}${a.detail.length > 160 ? "…" : ""}</div>`;
   el.addEventListener("click", () => {
     el.remove();
     if (a.onClick) a.onClick();
     else if (a.id) setView("alerts");
   });
   $("#toasts").prepend(el);
-  // Stay while someone is reading it or has it focused.
-  const expire = () => (el.matches(":hover, :focus") ? setTimeout(expire, 2000) : el.remove());
-  setTimeout(expire, a.severity === "high" || a.long ? 15000 : 7000);
+  setTimeout(() => el.remove(), a.severity === "high" ? 15000 : 7000);
   while ($("#toasts").children.length > 4) $("#toasts").lastChild.remove();
 }
 
@@ -1251,10 +1206,8 @@ function toast(a) {
 const RENDERERS = {
   overview: () => renderOverview(),
   devices: () => renderDevices(),
-  network: () => renderNetwork(),
-  usage: () => { renderUsage(); renderLive(); },
-  tools: () => { renderTrace(); renderDnsCheck(); renderWatch(); renderLeak(); },
-  security: () => { renderSecurity(); renderScorePanel(); section("#sec-risky").innerHTML = riskiestHtml(8); },
+  network: () => { renderNetwork(); renderReadiness(); },
+  security: () => { renderSecurity(); $("#sec-risky").innerHTML = riskiestHtml(8); },
   audit: () => renderAudit(),
   timeline: () => renderTimeline(),
   map: () => (typeof renderMap === "function" ? renderMap() : null),
@@ -1269,8 +1222,7 @@ const RENDERERS = {
 
 let renderQueued = false;
 function render() {
-  // Nothing to draw while the window is hidden; it catches up when shown.
-  if (renderQueued || document.hidden) return;
+  if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
@@ -1293,14 +1245,12 @@ function pushHistory(snap) {
 
 document.addEventListener("click", async (e) => {
   if (state.palette && !e.target.closest(".palette-box") && e.target.closest("#palette")) return closePalette();
-  const t = e.target.closest("button, [data-mac], [data-goto], [data-pal]");
+  const t = e.target.closest("button, [data-mac], [data-goto], [data-group], [data-pal]");
   if (!t) return;
   if (t.dataset.view) return setView(t.dataset.view);
+  if (t.dataset.group) return setView(lastInGroup[t.dataset.group] || NAV[t.dataset.group][0]);
   if (t.id === "sec-risk-map") NMAP.color = "risk";
   if (t.dataset.goto) {
-    if (t.dataset.tab) state.setTab = t.dataset.tab;
-    if (t.dataset.secOpen) { state.secPick = t.dataset.secOpen; state.secFilter = "open"; segOn($("#sec-filter"), $('#sec-filter [data-f="open"]')); }
-    if (t.dataset.audit) state.auditTab = t.dataset.audit;
     if (t.dataset.filter && t.dataset.goto === "devices") {
       state.devFilter = t.dataset.filter;
       segOn($("#dev-filter"), $(`#dev-filter [data-f="${t.dataset.filter}"]`));
@@ -1317,7 +1267,6 @@ document.addEventListener("click", async (e) => {
     }
     return;
   }
-  if (t.dataset.split) return splitDevice(state.drawerMac, t.dataset.split);
   if (t.dataset.watch) {
     const d = state.devices.find((x) => x.mac === t.dataset.watch);
     if (d) {
@@ -1341,16 +1290,7 @@ document.addEventListener("click", async (e) => {
     t.setAttribute("aria-checked", t.getAttribute("aria-checked") !== "true");
     return savePrefs();
   }
-  if (t.dataset.ackIds) return call("ack_alerts", { ids: t.dataset.ackIds.split(",").map(Number) });
-  if (t.dataset.mute) return muteAlert(+t.dataset.mute);
-  if (t.dataset.unmuteKind) return call("unmute_alert", { kind: t.dataset.unmuteKind, key: t.dataset.unmuteKey });
-  if (t.dataset.sec) { state.secPick = t.dataset.sec; return render(); }
-  if (t.dataset.tlFilter) return $(`#tl-filter [data-f="${t.dataset.tlFilter}"]`).click();
-  if (t.dataset.tlMore) { state.tlDays += 3; return render(); }
-  if (t.dataset.groupToggle) {
-    if (!state.groupsOpen.delete(t.dataset.groupToggle)) state.groupsOpen.add(t.dataset.groupToggle);
-    return render();
-  }
+  if (t.dataset.ack) return call("ack_alert", { id: +t.dataset.ack });
   if (t.dataset.expert) {
     const id = +t.dataset.expert;
     if (!state.expertOpen.delete(id)) state.expertOpen.add(id);
@@ -1366,7 +1306,10 @@ document.addEventListener("click", async (e) => {
     }
     return;
   }
-  if (blockClick(t)) return;
+  if (t.dataset.block) {
+    e.stopPropagation();
+    return blockEntry(t.dataset.block);
+  }
   if (t.dataset.copy) {
     e.stopPropagation();
     copyText(t.dataset.copy).then(
@@ -1379,8 +1322,8 @@ document.addEventListener("click", async (e) => {
   const seg = t.closest(".seg");
   if (seg && t.dataset.f) {
     if (seg.id === "heat-metric") { heat.metric = t.dataset.f; segOn(seg, t); return render(); }
-    const key = { "dev-filter": "devFilter", "conn-filter": "connFilter", "alert-filter": "alertFilter", "alert-sev": "alertSev", "dns-mode": "dnsMode", "usage-view": "usageView", "ble-filter": "bleFilter", "tl-filter": "tlFilter", "hist-range": "histRange", "set-tabs": "setTab", "audit-tabs": "auditTab", "sec-filter": "secFilter" }[seg.id];
-    if (key) { state[key] = t.dataset.f; if (key === "secFilter") state.secPick = null; segOn(seg, t); return render(); }
+    const key = { "dev-filter": "devFilter", "conn-filter": "connFilter", "alert-filter": "alertFilter", "alert-sev": "alertSev", "dns-mode": "dnsMode", "usage-view": "usageView", "ble-filter": "bleFilter", "tl-filter": "tlFilter", "hist-range": "histRange" }[seg.id];
+    if (key) { state[key] = t.dataset.f; segOn(seg, t); return render(); }
   }
   if (t.dataset.mac && !t.matches("button")) return openDrawer(t.dataset.mac);
 
@@ -1407,11 +1350,7 @@ document.addEventListener("click", async (e) => {
       return;
     case "forget":
       closeDrawer();
-      return removeDevices([mac]);
-    case "clean-up":
-      return cleanUpDevices();
-    case "undo-remove":
-      return undoRemove();
+      return call("forget_device", { mac });
     case "speed-test":
       state.speed = { running: true, phase: "latency", mbps: null, error: null };
       render();
@@ -1451,27 +1390,6 @@ document.addEventListener("click", async (e) => {
       return runLeakTest();
     case "report":
       return weeklyReport();
-    case "show-forwards": {
-      setView("network");
-      const el = $("#forwards");
-      el.closest("details").open = true;
-      // The opened section only gets its height after the next frame.
-      return requestAnimationFrame(() => requestAnimationFrame(() => el.scrollIntoView({ block: "center" })));
-    }
-    case "toggle-outages":
-      state.allOutages = !state.allOutages;
-      return render();
-    case "toggle-ports":
-      state.auditAllPorts = !state.auditAllPorts;
-      return render();
-    case "connection-report":
-      return connectionReport();
-    case "save-feed-key": {
-      const key = $("#feed-key").value.trim();
-      return key ? saveFeedKey(key) : $("#feed-key").focus();
-    }
-    case "remove-feed-key":
-      return saveFeedKey("");
     case "palette":
       return openPalette();
     case "trace": {
@@ -1502,10 +1420,7 @@ document.addEventListener("click", async (e) => {
 });
 
 function segOn(group, btn) {
-  group.querySelectorAll("button").forEach((b) => {
-    b.classList.toggle("on", b === btn);
-    b.setAttribute("aria-pressed", b === btn);
-  });
+  group.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === btn));
 }
 
 // A tooltip for any element with data-tip (presence segments, meters…).
@@ -1524,16 +1439,13 @@ document.addEventListener("mousemove", (e) => {
 });
 
 $("#scan-btn").addEventListener("click", () => { state.scanning = true; render(); call("scan_network"); });
-$("#trust-all").addEventListener("click", trustAll);
+$("#trust-all").addEventListener("click", () => call("trust_all"));
 $("#ack-all").addEventListener("click", () => call("ack_alert", { id: null }));
-$("#clear-alerts").addEventListener("click", async () => {
-  const answer = await askDialog({ title: "Delete all alert history?", body: "<p>Open alerts are deleted too. This can't be undone.</p>", buttons: [["delete", "Delete", "danger-ghost"]] });
-  if (answer) call("clear_alerts");
-});
+$("#clear-alerts").addEventListener("click", () => { if (confirm("Delete all alert history?")) call("clear_alerts"); });
 $("#update-feeds").addEventListener("click", () => call("update_feeds"));
 $("#save-custom").addEventListener("click", async () => {
   await call("set_custom_blocklist", { text: $("#custom-list").value });
-  toast({ severity: "info", title: "Alert list saved", detail: "New entries apply to lookups from now on. They only raise alerts." });
+  toast({ severity: "info", title: "Blocklist saved", detail: "New entries apply to lookups from now on." });
 });
 $("#pref-notify").addEventListener("change", savePrefs);
 $("#pref-theme").addEventListener("change", savePrefs);
@@ -1548,7 +1460,6 @@ document.addEventListener("keydown", (e) => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); return state.palette ? closePalette() : openPalette(); }
   if (state.palette) {
-    if (e.key === "Tab") return e.preventDefault(); // the search box is its only stop
     if (e.key === "Escape") return closePalette();
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -1559,22 +1470,18 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); return runPalette(state.palette.sel); }
     return;
   }
-  // ⌘1–⌘7 (Ctrl on Windows and Linux) jump between sections, ⌘, opens Settings.
+  // ⌘1–⌘7 jump between sections, ⌘, opens Settings.
   const groups = ["overview", "activity", "devices", "network", "bluetooth", "traffic", "security"];
   if (mod && /^[1-7]$/.test(e.key)) { e.preventDefault(); const g = groups[+e.key - 1]; return setView(lastInGroup[g] || NAV[g][0]); }
   if (mod && e.key === ",") { e.preventDefault(); return setView("settings"); }
   // Escape closes the Locate window first when it is open over the details panel.
   if (e.key === "Escape") { closeDrawer(); if (state.locate) closeLocate(); else closeBtDrawer(); }
   if (e.key === "Enter" && e.target.id === "watch-input") addWatch();
-  if (e.key === "Enter" && e.target.id === "block-input") $("#block-add").click();
-  if (e.key === "Enter" && e.target.id === "feed-key") $('[data-action="save-feed-key"]').click();
   if (e.key === "Enter" && e.target.id === "label-input") $('[data-action="save-label"]').click();
   if (e.key === "Enter" && e.target.closest?.("#data-plan")) savePrefs();
   if (e.key === "Enter" && e.target.id === "trace-target") $('[data-action="trace"]').click();
 });
 ["#dev-search", "#conn-search", "#dns-search", "#alert-search"].forEach((s) => $(s)?.addEventListener("input", render));
-$("#alert-routine").addEventListener("change", (e) => { state.alertRoutine = e.target.checked; render(); });
-$("#drawer").addEventListener("change", (e) => { if (e.target.id === "kind-select") saveKind(state.drawerMac, e.target); });
 $("#dev-net").addEventListener("change", (e) => { state.devNet = e.target.value; render(); });
 $("#palette-input").addEventListener("input", () => { if (state.palette) { state.palette.sel = 0; renderPalette(); } });
 window.addEventListener("resize", render);
@@ -1584,14 +1491,11 @@ function mergeUsage(rows) {
 }
 
 async function init() {
-  if (OS !== "mac") for (const k of document.querySelectorAll("kbd")) k.textContent = k.textContent.replace("⌘", "Ctrl+");
   const snap = await invoke("get_snapshot");
   Object.assign(state, {
     net: snap.net,
     devices: snap.devices,
     alerts: snap.alerts,
-    mutes: snap.mutes,
-    risks: snap.device_risks,
     capture: snap.capture,
     feeds: snap.feeds,
     traffic: snap.traffic.ts ? snap.traffic : null,
@@ -1605,7 +1509,6 @@ async function init() {
     healthSupported: snap.health_supported,
     outage: snap.outage,
     outages: snap.outages,
-    dnsDown: snap.dns_down,
     wifi: snap.wifi,
     firewall: snap.firewall,
     publicInfo: snap.public,
@@ -1629,7 +1532,6 @@ async function init() {
 
   listen("devices", (e) => {
     state.devices = e.payload;
-    refreshRisks();
     for (const d of state.devices) if (state.portChecks.has(d.mac) && d.ports_checked_at && Date.now() - d.ports_checked_at < 60000) state.portChecks.delete(d.mac);
     render();
   });
@@ -1638,13 +1540,10 @@ async function init() {
     const i = state.alerts.findIndex((a) => a.id === alert.id);
     if (i >= 0) state.alerts[i] = alert; else state.alerts.push(alert);
     if (is_new) toast(alert);
-    refreshRisks();
     render();
   });
-  listen("mutes", (e) => { state.mutes = e.payload; renderIf("settings"); });
   listen("alerts", (e) => {
     state.alerts = e.payload;
-    refreshRisks();
     // Alert ids start over after "Clear history"; don't let a new card inherit an open one.
     state.expertOpen = new Set([...state.expertOpen].filter((id) => state.alerts.some((a) => a.id === id)));
     render();
@@ -1668,27 +1567,24 @@ async function init() {
     render();
   });
   listen("capture", (e) => { state.capture = e.payload; render(); });
-  listen("blocked", (e) => { state.blocked = e.payload; render(); });
   listen("feeds", (e) => { state.feeds = e.payload; render(); });
-  listen("net", (e) => { state.net = e.payload; render(); refreshBlocked(); });
+  listen("net", (e) => { state.net = e.payload; render(); });
   listen("settings", (e) => { state.settings = e.payload; applyTheme(); render(); });
-  listen("router", (e) => { state.router = e.payload; refreshRisks(); renderIf("overview", "network", "usage"); });
+  listen("router", (e) => { state.router = e.payload; renderIf("overview", "network"); });
   listen("wan", (e) => {
     state.wan.push(e.payload);
     if (state.wan.length > 200) state.wan.splice(0, state.wan.length - 200);
-    renderIf("overview", "usage");
+    renderIf("overview", "network");
   });
-  listen("usage", (e) => { mergeUsage(e.payload); renderIf("overview", "usage"); });
-  listen("forecast", (e) => { state.forecast = e.payload; renderIf("overview", "usage"); });
+  listen("usage", (e) => { mergeUsage(e.payload); renderIf("overview", "network"); });
+  listen("forecast", (e) => { state.forecast = e.payload; renderIf("overview", "network"); });
   listen("speedschedule", (e) => { state.speedNext = e.payload; renderIf("network"); });
   listen("health", (e) => {
-    state.healthSupported = true;
     state.health.push(e.payload.sample);
     if (state.health.length > 360) state.health.splice(0, state.health.length - 360);
     state.outage = e.payload.outage;
     render();
   });
-  listen("dns_down", (e) => { state.dnsDown = e.payload; render(); });
   listen("outages", (e) => { state.outages = e.payload; renderIf("network", "overview", "history", "timeline"); });
   listen("wifi", (e) => { state.wifi = e.payload.wifi; state.firewall = e.payload.firewall; renderIf("network", "bluetooth", "wifi"); });
   listen("location", (e) => { state.location = e.payload; render(); });
@@ -1699,7 +1595,7 @@ async function init() {
     state.linkLog = e.payload.log;
     renderIf("network", "overview");
   });
-  listen("watch", (e) => { state.watch = e.payload; renderIf("tools"); });
+  listen("watch", (e) => { state.watch = e.payload; renderIf("network"); });
   listen("audit", (e) => { state.audit = e.payload; renderIf("audit", "security", "overview"); });
   listen("ble_locate", (e) => {
     if (state.locate?.id === e.payload.id) {
@@ -1717,8 +1613,8 @@ async function init() {
       locateSample(d.rssi, Date.now());
       renderLocate();
     }
-    if (state.view === "bluetooth") render();
-    else if (!document.hidden) renderChrome();
+    renderIf("bluetooth");
+    renderChrome();
   });
   listen("speedtest", (e) => {
     const p = e.payload;
@@ -1732,18 +1628,8 @@ async function init() {
     renderIf("network", "history");
   });
 
-  refreshBlocked();
   wireMap();
   setInterval(refreshConnections, 3000);
-  // The Security count covers listening apps, so keep them fresh on every page.
-  setInterval(() => { if (!document.hidden) refreshListeners(); }, 60_000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) return;
-    render();
-    refreshConnections();
-    refreshListeners();
-  });
-  refreshListeners();
   setInterval(render, 30000); // keep "x minutes ago" fresh
   render();
 }

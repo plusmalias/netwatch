@@ -102,21 +102,6 @@ impl History {
         b.tx += tx;
     }
 
-    /// How long the connection was being checked between two times, or `None`
-    /// when the history doesn't go back that far.
-    pub fn checked_ms(&self, start: u64, end: u64, interval_ms: u64) -> Option<u64> {
-        if self.buckets.front()?.t > start {
-            return None;
-        }
-        let checks: u64 = self
-            .buckets
-            .iter()
-            .filter(|b| b.t + BUCKET_MS > start && b.t <= end)
-            .map(|b| b.checks as u64)
-            .sum();
-        Some((checks * interval_ms).min(end.saturating_sub(start)))
-    }
-
     /// Buckets since `since`, merged into steps of `step_ms` (a multiple of five minutes).
     pub fn points(&self, since: u64, step_ms: u64) -> Vec<Point> {
         let step = step_ms.max(BUCKET_MS);
@@ -164,19 +149,6 @@ mod tests {
             buckets: VecDeque::new(),
             dirty: false,
         }
-    }
-
-    #[test]
-    fn knows_how_much_of_a_period_was_checked() {
-        let mut h = hist();
-        let up = |ts| HealthSample { ts, gateway_ms: None, internet_ms: None };
-        for i in 0..6 {
-            h.add_health(&up(BUCKET_MS + i * 10_000));
-        }
-        h.add_health(&up(BUCKET_MS * 100));
-        let hours = BUCKET_MS * 100;
-        assert_eq!(h.checked_ms(BUCKET_MS, hours, 10_000), Some(70_000));
-        assert_eq!(h.checked_ms(0, hours, 10_000), None, "before the history starts");
     }
 
     #[test]

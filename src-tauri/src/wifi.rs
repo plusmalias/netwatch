@@ -1,6 +1,5 @@
-//! This computer's Wi-Fi link and firewall. On macOS the details come from
-//! `system_profiler` and `socketfilterfw`, which need no privileges; see
-//! `sys_linux.rs` and `sys_windows.rs` for the others.
+//! This computer's Wi-Fi link and firewall. macOS only for now: the details
+//! come from `system_profiler` and `socketfilterfw`, which need no privileges.
 
 use serde::Serialize;
 
@@ -48,33 +47,9 @@ pub fn read(interface: &str) -> Option<WifiInfo> {
     parse_system_profiler(&String::from_utf8_lossy(&out.stdout), interface)
 }
 
-#[cfg(target_os = "linux")]
-pub use crate::sys_linux::{firewall, wifi as read};
-#[cfg(windows)]
-pub use crate::sys_windows::{firewall, wifi as read};
-
-/// "5 GHz" for a frequency in MHz.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub fn band_of_mhz(mhz: u32) -> Option<String> {
-    band_label(match mhz {
-        2400..=2500 => 1,
-        4900..=5924 => 2,
-        5925..=7125 => 3,
-        _ => return None,
-    })
-}
-
-/// The channel whose centre is at this frequency in MHz.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn channel_of_mhz(mhz: u32) -> Option<u32> {
-    Some(match mhz {
-        2484 => 14,
-        2412..=2472 => (mhz - 2407) / 5,
-        5000..=5924 => (mhz - 5000) / 5,
-        5935 => 2,
-        5955..=7115 => (mhz - 5950) / 5,
-        _ => return None,
-    })
+#[cfg(not(target_os = "macos"))]
+pub fn read(_interface: &str) -> Option<WifiInfo> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -84,6 +59,11 @@ pub fn firewall() -> Option<FirewallInfo> {
         .output()
         .ok()?;
     parse_firewall(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn firewall() -> Option<FirewallInfo> {
+    None
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

@@ -90,13 +90,6 @@ pub struct BleDevice {
     pub mine: bool,
     /// Key of the paired device this advert matches by name (yours).
     pub paired: Option<String>,
-    /// How steadily it has been heard, for the tracker rules in `bt_tags`.
-    #[serde(skip)]
-    pub stay: crate::bt_tags::Stay,
-    /// The first identifier this tag had, once that has been worked out (tags
-    /// change theirs), so one tag raises one alert a day.
-    #[serde(skip)]
-    pub first_id: Option<String>,
 }
 
 /// An unknown tracker worth warning about: not marked as yours or paired, and
@@ -423,10 +416,10 @@ pub fn read_paired() -> Option<BtInfo> {
     Some(info)
 }
 
-#[cfg(target_os = "linux")]
-pub use crate::sys_linux::paired_bluetooth as read_paired;
-#[cfg(windows)]
-pub use crate::sys_windows::paired_bluetooth as read_paired;
+#[cfg(not(target_os = "macos"))]
+pub fn read_paired() -> Option<BtInfo> {
+    None
+}
 
 /// A battery level from `ioreg -r -l -k BatteryPercent`.
 #[derive(Debug, Clone, PartialEq)]
@@ -828,7 +821,7 @@ mod tests {
             controller: None,
             paired: vec![
                 // Matched by address, even though the names differ.
-                paired_dev("Alex's mouse", Some("D0:C0:50:AA:BB:CC"), true, &[]),
+                paired_dev("Maka's mouse", Some("D0:C0:50:AA:BB:CC"), true, &[]),
                 // Matched by name ("Jorden's Magic Keyboard with Touch ID" contains the product).
                 paired_dev("Jorden's Magic Keyboard with Touch ID", Some("11:22:33:44:55:66"), true, &[]),
                 // Already has a level from system_profiler: not overwritten or duplicated.
@@ -891,7 +884,7 @@ mod tests {
         ];
         assert_eq!(paired_match(" mak ", &paired).map(|p| p.key.as_str()), Some("mak"));
         assert!(paired_match("AirPods", &paired).is_none(), "generic names never match");
-        assert!(paired_match("Alex's TV", &paired).is_none());
+        assert!(paired_match("Mak's TV", &paired).is_none());
         assert!(paired_match("Ma", &paired).is_none());
     }
 

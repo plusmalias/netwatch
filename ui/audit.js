@@ -20,11 +20,11 @@ function auditIn(ts) {
 const auditPortChip = (p, fresh) => {
   const label = PORT_LABEL[p] ? ` ${esc(PORT_LABEL[p])}` : "";
   const risky = RISKY_PORTS.has(p);
-  if (fresh) return `<span class="chip ${risky ? "bad" : "warn"}" data-tip="Opened since the audit before">New: ${p}${label}</span>`;
+  if (fresh) return `<span class="chip ${risky ? "bad" : "warn"}" data-tip="Opened since the previous audit">New: ${p}${label}</span>`;
   return `<span class="chip ${risky ? "bad" : ""}">${p}${label}</span>`;
 };
 
-const auditOffNote = () => '<p class="muted small">This audit is switched off. <button class="btn link" data-goto="settings" data-tab="monitoring">Turn it on in Settings</button></p>';
+const auditOffNote = () => '<p class="muted small">This audit is switched off. <button class="btn link" data-goto="settings">Turn it on in Settings</button></p>';
 
 // ------------------------------------------------------------------ panels
 
@@ -42,14 +42,14 @@ function auditPortsPanel(a, s) {
     : '<p class="muted small">No results yet. The first audit sets each device\'s baseline, so nothing alerts until the second one.</p>';
   const runs = [...(p.runs || [])].reverse();
   const history = runs.length
-    ? `<details class="more"><summary>Last ${runs.length} runs</summary>
-       <table class="table compact"><thead><tr><th>When</th><th class="num">Answered</th><th class="num">No answer</th><th class="num">Opened</th><th class="num">Closed</th></tr></thead><tbody>
-       ${runs.map((r) => `<tr><td title="${esc(fullTime(r.ts))}">${esc(fullTime(r.ts))}</td><td class="num">${r.devices}</td><td class="num">${r.silent || 0}</td><td class="num">${r.opened ? `<b>${r.opened}</b>` : 0}</td><td class="num">${r.closed}</td></tr>`).join("")}</tbody></table></details>`
+    ? `<div class="panel-head" style="margin-top:14px"><h2>Recent runs <span class="muted">(last ${runs.length} of 12)</span></h2></div>
+       <table class="table compact"><thead><tr><th>When</th><th class="num">Devices</th><th class="num">Opened</th><th class="num">Closed</th></tr></thead><tbody>
+       ${runs.map((r) => `<tr><td title="${esc(fullTime(r.ts))}">${esc(fullTime(r.ts))}</td><td class="num">${r.devices}</td><td class="num">${r.opened ? `<b>${r.opened}</b>` : 0}</td><td class="num">${r.closed}</td></tr>`).join("")}</tbody></table>`
     : "";
   return `<div class="panel">
     <div class="panel-head"><h2>Port audit</h2>
       <button class="btn" data-action="audit-ports"${running ? " disabled" : ""}>${running ? "Running…" : "Run audit now"}</button></div>
-    <p class="muted small">Once a week NetWatch checks the common ports (remote access, file sharing, printing, cameras) on every device that's online, this computer included, two at a time. A device's first result is its baseline; ports that open afterwards raise an alert, and ports that close are just recorded. A device that is asleep or doesn't answer keeps its last result.</p>
+    <p class="muted small">Once a week NetWatch checks the common ports (remote access, file sharing, printing, cameras) on every device that's online, this computer included, two at a time. A device's first result is its baseline; ports that open afterwards raise an alert, and ports that close are just recorded.</p>
     ${s.port_audit ? "" : auditOffNote()}
     <dl class="facts compact">
       <dt>Last run</dt><dd>${p.last_run ? `${ago(p.last_run)} <span class="muted small">(${esc(fullTime(p.last_run))})</span>` : "Not yet"}</dd>
@@ -61,47 +61,22 @@ function auditPortsPanel(a, s) {
 function auditListenersPanel(a, s) {
   const l = a.listeners;
   const live = new Set((a.live?.listening || []).map((x) => `${x.process}:${x.port}`));
-  const rows = Object.values(l.known || {});
+  const rows = Object.values(l.known || {}).sort((x, y) => Number(y.new) - Number(x.new) || x.port - y.port);
   const fresh = rows.filter((r) => r.new).length;
-  // One row per app: many apps pick a random port each time they start.
-  const apps = new Map();
-  for (const r of rows) {
-    const g = apps.get(r.process) || { process: r.process, all: [], now: [] };
-    g.all.push(r);
-    if (live.has(`${r.process}:${r.port}`)) g.now.push(r);
-    apps.set(r.process, g);
-  }
-  const groups = [...apps.values()].sort((x, y) => Number(!!y.now.length) - Number(!!x.now.length) || x.process.localeCompare(y.process));
-  const stopped = groups.filter((g) => !g.now.length).length;
-  const shown = state.auditAllPorts ? groups : groups.filter((g) => g.now.length);
-  const ports = (list) => {
-    const p = list.map((r) => r.port).sort((x, y) => x - y);
-    return p.length > 8 ? `${p.slice(0, 8).join(", ")} and ${p.length - 8} more` : p.join(", ");
-  };
-  const table = !rows.length ? '<p class="muted small">Taking the baseline…</p>'
-    : `${shown.length ? `<table class="table compact"><thead><tr><th>App</th><th>Listening now</th><th>Ports used before</th><th>First seen</th></tr></thead><tbody>
-        ${shown.map((g) => {
-          const newest = g.now.filter((r) => r.new).sort((x, y) => y.first_seen - x.first_seen)[0];
-          const before = g.all.filter((r) => !g.now.includes(r));
-          return `<tr><td><b>${esc(g.process)}</b></td>
-          <td>${g.now.length ? `<span class="dot good"></span> ${ports(g.now)}${newest && Date.now() - newest.first_seen < AUDIT_DAY ? ` <span class="chip warn" title="${esc(fullTime(newest.first_seen))}">New, ${ago(newest.first_seen)}</span>` : ""}` : '<span class="muted">Not listening</span>'}</td>
-          <td class="muted">${before.length ? ports(before) : "—"}</td>
-          <td class="muted nowrap">${ago(Math.min(...g.all.map((r) => r.first_seen)))}</td></tr>`;
-        }).join("")}</tbody></table>` : '<p class="muted small">Nothing is listening right now.</p>'}
-      ${stopped ? `<button class="btn link small" data-action="toggle-ports">${state.auditAllPorts ? "Hide" : "Show"} ${stopped} app${stopped > 1 ? "s" : ""} no longer listening</button>` : ""}`;
+  const table = rows.length
+    ? `<table class="table compact"><thead><tr><th>App</th><th class="num">Port</th><th>Status</th><th>Now</th></tr></thead><tbody>
+        ${rows.map((r) => `<tr class="${r.new ? "row-new" : ""}">
+          <td><b>${esc(r.process)}</b></td><td class="num">${r.port}</td>
+          <td>${r.new ? `<span class="chip warn" title="${esc(fullTime(r.first_seen))}">New, ${ago(r.first_seen)}</span>` : '<span class="chip">Baseline</span>'}</td>
+          <td>${live.has(`${r.process}:${r.port}`) ? '<span class="dot good"></span> Listening' : '<span class="muted">Not listening</span>'}</td></tr>`).join("")}</tbody></table>`
+    : '<p class="muted small">Taking the baseline…</p>';
   return `<div class="panel">
     <div class="panel-head"><h2>Listening apps</h2></div>
     <p class="muted small">Apps on this computer that accept connections from other devices (TCP, not just from this computer). NetWatch looks every minute. What's listening the first time is the baseline; a new app or port raises an alert.</p>
     ${s.listener_watch ? "" : auditOffNote()}
-    <p class="small">${l.baseline_at ? `Baseline taken ${ago(l.baseline_at)}. ${rows.length} app and port combinations recorded, ${fresh} of them since the baseline.` : ""}</p>
+    <p class="small">${l.baseline_at ? `Baseline taken ${ago(l.baseline_at)}. ${rows.length - fresh} in the baseline, ${fresh ? `<b>${fresh} new</b>` : "none new"}.` : ""}</p>
     ${table}</div>`;
 }
-
-const STARTUP_WHERE = {
-  mac: "Launch agents and daemons are programs macOS starts for you (in ~/Library/LaunchAgents, /Library/LaunchAgents and /Library/LaunchDaemons).",
-  windows: "These are the programs Windows starts for you when you sign in (from the registry's Run keys and the Startup folders).",
-  linux: "These are the programs your desktop and systemd start for you (in ~/.config/autostart, /etc/xdg/autostart, ~/.config/systemd/user and /etc/systemd/system).",
-}[OS];
 
 function auditLaunchPanel(a, s) {
   const l = a.launch;
@@ -112,11 +87,11 @@ function auditLaunchPanel(a, s) {
           <td><div class="primary truncate" title="${esc(i.path)}">${esc(i.label)}</div><div class="muted small">${i.run_at_load ? "Runs at login or startup" : "Runs when needed"}</div></td>
           <td class="mono truncate" title="${esc(i.program || "")}">${esc(i.program || "—")}</td>
           <td class="muted">${esc(i.scope)}</td>
-          <td><div class="chips">${i.risk ? `<span class="chip bad" data-tip="${esc(`This item ${i.risk}`)}">Check this</span>` : ""}${i.new ? `<span class="chip warn" title="${esc(fullTime(i.first_seen))}">New, ${ago(i.first_seen)}</span>` : i.changed ? "" : '<span class="chip">Baseline</span>'}${i.changed ? `<span class="chip warn" title="${esc(fullTime(i.changed))}" data-tip="What it runs changed">Changed, ${ago(i.changed)}</span>` : ""}</div></td></tr>`).join("")}</tbody></table>`
-    : `<p class="muted small">${l.scanned_at ? "No startup items found." : "Scanning…"}</p>`;
+          <td><div class="chips">${i.risk ? `<span class="chip bad" data-tip="${esc(`This item ${i.risk}`)}">Check this</span>` : ""}${i.new ? `<span class="chip warn" title="${esc(fullTime(i.first_seen))}">New, ${ago(i.first_seen)}</span>` : '<span class="chip">Baseline</span>'}</div></td></tr>`).join("")}</tbody></table>`
+    : `<p class="muted small">${l.scanned_at ? "No startup items found." : "Scanning… Startup items are checked on macOS only."}</p>`;
   return `<div class="panel">
     <div class="panel-head"><h2>Startup items</h2></div>
-    <p class="muted small">${STARTUP_WHERE} Malware often adds one to survive a restart. NetWatch looks every 5 minutes. A new item, or one that starts running something else, raises an alert, a serious one if its program lives in a temporary or hidden folder${OS === "mac" ? " or fails its signature check" : ""}. An app that updates itself in the same place doesn't. NetWatch's own login item is left out.</p>
+    <p class="muted small">Launch agents and daemons are programs macOS starts for you (in ~/Library/LaunchAgents, /Library/LaunchAgents and /Library/LaunchDaemons). Malware often adds one to survive a restart. NetWatch looks every 5 minutes. A new item raises an alert, a serious one if its program lives in a temporary or hidden folder or fails its signature check. NetWatch's own login item is left out.</p>
     ${s.launch_watch ? "" : auditOffNote()}
     <p class="small">${l.scanned_at ? `Scanned ${ago(l.scanned_at)}. ${items.length} item${items.length === 1 ? "" : "s"}, ${items.filter((i) => i.new).length} new, ${items.filter((i) => i.risk).length} flagged.` : ""}</p>
     ${table}</div>`;
@@ -213,7 +188,7 @@ function auditCertsPanel(a, s) {
   }).join("");
   const table = hosts.length
     ? `<table class="table compact"><thead><tr><th>Site</th><th class="num">Days left</th><th>Issuer</th><th>Status</th><th>Checked</th></tr></thead><tbody>${rows}</tbody></table>`
-    : '<p class="muted small">No sites to check. Add a website, such as <span class="mono">example.com</span>, under Watched hosts on the <button class="btn link" data-goto="tools">Tools page</button> and NetWatch checks its HTTPS certificate too (port 443, or the port you give). IP addresses are skipped.</p>';
+    : '<p class="muted small">No sites to check. Add a website, such as <span class="mono">example.com</span>, under Watched hosts on the <button class="btn link" data-goto="network">Connection page</button> and NetWatch checks its HTTPS certificate too (port 443, or the port you give). IP addresses are skipped.</p>';
 
   const ic = c.intercept;
   const verdicts = {
@@ -232,7 +207,7 @@ function auditCertsPanel(a, s) {
   return `<div class="panel">
     <div class="panel-head"><h2>Certificates</h2>
       <button class="btn" data-action="audit-certs"${running ? " disabled" : ""}>${running ? "Checking…" : "Check now"}</button></div>
-    <p class="muted small">NetWatch opens a secure connection to each watched site every 6 hours, using its own list of trusted authorities rather than this computer's. It alerts when a certificate is about to expire (14 days: medium, 3 days: high), is already expired, can't be verified, or switches to a different issuer. A renewal by the same issuer is just recorded.</p>
+    <p class="muted small">NetWatch opens a secure connection to each watched site every 6 hours, using its own list of trusted authorities rather than the Mac's keychain. It alerts when a certificate is about to expire (14 days: medium, 3 days: high), is already expired, can't be verified, or switches to a different issuer. A renewal by the same issuer is just recorded.</p>
     ${s.cert_checks ? "" : auditOffNote()}
     <dl class="facts compact"><dt>Last run</dt><dd>${c.last_run ? `${ago(c.last_run)} <span class="muted small">(next ${auditIn(a.certs_next)})</span>` : "Not yet"}</dd></dl>
     ${table}
@@ -244,9 +219,8 @@ function auditCertsPanel(a, s) {
 function renderAudit() {
   const a = state.audit;
   const s = state.settings || {};
-  segOn($("#audit-tabs"), $(`#audit-tabs [data-f="${state.auditTab}"]`));
-  section("#audit-body").innerHTML = a
-    ? { ports: auditPortsPanel, listeners: auditListenersPanel, launch: auditLaunchPanel, network: auditNetworkPanel, certs: auditCertsPanel }[state.auditTab](a, s)
+  $("#audit-body").innerHTML = a
+    ? [auditPortsPanel(a, s), auditListenersPanel(a, s), auditLaunchPanel(a, s), auditNetworkPanel(a, s), auditCertsPanel(a, s)].join("")
     : '<div class="panel empty">Loading…</div>';
 }
 
@@ -276,34 +250,33 @@ function auditChecks(add) {
   if (!a || !s) return;
   const open = openAlerts();
   const alertsOf = (kind) => open.filter((x) => x.kind === kind);
-  // `fromAlerts` marks an item that only repeats open alerts.
-  const seeTab = (audit, fromAlerts = false) => ({ label: "See audit", goto: "audit", audit, fromAlerts });
-  const off = { label: "Settings", goto: "settings", tab: "monitoring" };
+  const see = { label: "See audit", goto: "audit" };
+  const off = { label: "Settings", goto: "settings" };
   const list = (alerts) => alerts.slice(0, 3).map((x) => x.title).join("; ") + (alerts.length > 3 ? "…" : "");
 
   // Weekly port audit
   const ports = alertsOf("port_audit");
   if (!s.port_audit) add("info", "Weekly port audit is off", "NetWatch isn't checking your devices for newly opened ports.", off);
   else if (!a.ports.last_run) add("info", "Port audit hasn't run yet", "It runs by itself soon after the first scan, then every week. You can run it now.", { label: "Run audit now", action: "audit-ports" });
-  else if (ports.length) add(auditStatus(ports), `${ports.length} newly opened port${ports.length > 1 ? "s" : ""} found by the port audit`, `${list(ports)}. Turn off services you don't use.`, seeTab("ports", true));
-  else add("good", "No new open ports", `The port audit checked ${a.ports.runs[a.ports.runs.length - 1]?.devices ?? 0} device${a.ports.runs[a.ports.runs.length - 1]?.devices === 1 ? "" : "s"} ${ago(a.ports.last_run)}; next one ${auditIn(a.ports_next)}.`, seeTab("ports"));
+  else if (ports.length) add(auditStatus(ports), `${ports.length} newly opened port${ports.length > 1 ? "s" : ""} found by the port audit`, `${list(ports)}. Turn off services you don't use.`, see);
+  else add("good", "No new open ports", `The port audit checked ${a.ports.runs[a.ports.runs.length - 1]?.devices ?? 0} device${a.ports.runs[a.ports.runs.length - 1]?.devices === 1 ? "" : "s"} ${ago(a.ports.last_run)}; next one ${auditIn(a.ports_next)}.`, see);
 
   // Listening apps
   const listeners = alertsOf("new_listener");
   if (!s.listener_watch) add("info", "Listening-app watch is off", "NetWatch isn't looking for apps that start accepting connections.", off);
-  else if (!a.listeners.baseline_at) add("info", "Learning which apps listen", "NetWatch is taking a baseline of the apps that accept connections.", seeTab("listeners"));
-  else if (listeners.length) add(auditStatus(listeners), `${listeners.length} app${listeners.length > 1 ? "s" : ""} started accepting connections`, `${list(listeners)}. Normal for sharing and media apps; quit anything you don't recognise.`, seeTab("listeners", true));
-  else add("good", "No new listening apps", `${Object.keys(a.listeners.known).length} app${Object.keys(a.listeners.known).length === 1 ? "" : "s"} known to accept connections; nothing new since the baseline.`, seeTab("listeners"));
+  else if (!a.listeners.baseline_at) add("info", "Learning which apps listen", "NetWatch is taking a baseline of the apps that accept connections.", see);
+  else if (listeners.length) add(auditStatus(listeners), `${listeners.length} app${listeners.length > 1 ? "s" : ""} started accepting connections`, `${list(listeners)}. Normal for sharing and media apps; quit anything you don't recognise.`, see);
+  else add("good", "No new listening apps", `${Object.keys(a.listeners.known).length} app${Object.keys(a.listeners.known).length === 1 ? "" : "s"} known to accept connections; nothing new since the baseline.`, see);
 
   // Startup items
   const launch = alertsOf("launch_item");
-  const flagged = (a.launch.items || []).filter((i) => i.risk && !i.new && !i.changed);
-  if (!s.launch_watch) add("info", "Startup-item watch is off", "NetWatch isn't looking for programs that start by themselves.", off);
-  else if (!a.launch.baseline_at) add("info", "Startup items not scanned yet", "NetWatch checks them every few minutes.", seeTab("launch"));
+  const flagged = (a.launch.items || []).filter((i) => i.risk && !i.new);
+  if (!s.launch_watch) add("info", "Startup-item watch is off", "NetWatch isn't looking for new launch agents and daemons.", off);
+  else if (!a.launch.baseline_at) add("info", "Startup items not scanned yet", "NetWatch checks them every few minutes (macOS only).", see);
   else {
-    if (launch.length) add(auditStatus(launch), `${launch.length} new or changed startup item${launch.length > 1 ? "s" : ""}`, `${list(launch)}. Malware often adds or takes over one of these to survive a restart.`, seeTab("launch", true));
-    if (flagged.length) add("warn", `${flagged.length} startup item${flagged.length > 1 ? "s" : ""} run from temporary or hidden folders`, `${flagged.slice(0, 3).map((i) => i.label).join(", ")}${flagged.length > 3 ? "…" : ""}. Programs that start automatically don't normally live there.`, seeTab("launch"));
-    if (!launch.length && !flagged.length) add("good", "No new or changed startup items", `${a.launch.items.length} startup item${a.launch.items.length === 1 ? "" : "s"} watched; nothing new or changed since the baseline.`, seeTab("launch"));
+    if (launch.length) add(auditStatus(launch), `${launch.length} new startup item${launch.length > 1 ? "s" : ""}`, `${list(launch)}. Malware often adds one of these to survive a restart.`, see);
+    if (flagged.length) add("warn", `${flagged.length} startup item${flagged.length > 1 ? "s" : ""} run from temporary or hidden folders`, `${flagged.slice(0, 3).map((i) => i.label).join(", ")}${flagged.length > 3 ? "…" : ""}. Programs that start automatically don't normally live there.`, see);
+    if (!launch.length && !flagged.length) add("good", "No new startup items", `${a.launch.items.length} startup item${a.launch.items.length === 1 ? "" : "s"} watched; nothing new since the baseline.`, see);
   }
 
   // DNS and router
@@ -311,22 +284,22 @@ function auditChecks(add) {
   const dhcp = alertsOf("dhcp_change");
   const rec = state.net?.gateway_mac ? a.network?.networks?.[state.net.gateway_mac] : null;
   if (!s.dns_watch) add("info", "DNS and router watch is off", "NetWatch isn't watching for changes to your DNS or DHCP servers.", off);
-  else if (dns.length) add(auditStatus(dns), "Your DNS servers changed", `${list(dns)}. If you didn't change them, your router or this computer may have been tampered with.`, seeTab("network", true));
-  else if (dhcp.length) add("note", "A different DHCP server answered", `${list(dhcp)}. Expected after swapping a router; otherwise look for an unfamiliar device.`, seeTab("network", true));
-  else if (rec) add("good", "DNS and DHCP servers unchanged", `This network still uses ${(rec.dns_now || []).join(", ") || "its usual DNS"} and DHCP ${rec.dhcp_last || "server"}.`, seeTab("network"));
-  else add("info", "DNS and router settings not recorded yet", "NetWatch keeps a baseline for each network once it knows the router's address.", seeTab("network"));
+  else if (dns.length) add(auditStatus(dns), "Your DNS servers changed", `${list(dns)}. If you didn't change them, your router or this Mac may have been tampered with.`, see);
+  else if (dhcp.length) add("note", "A different DHCP server answered", `${list(dhcp)}. Expected after swapping a router; otherwise look for an unfamiliar device.`, see);
+  else if (rec) add("good", "DNS and DHCP servers unchanged", `This network still uses ${(rec.dns_now || []).join(", ") || "its usual DNS"} and DHCP ${rec.dhcp_last || "server"}.`, see);
+  else add("info", "DNS and router settings not recorded yet", "NetWatch keeps a baseline for each network once it knows the router's address.", see);
 
   // Look-alike Wi-Fi
   const twins = alertsOf("evil_twin");
   const w = a.live?.wifi;
   if (!s.evil_twin_watch) add("info", "Look-alike Wi-Fi check is off", "NetWatch isn't looking for other networks copying your Wi-Fi name.", off);
-  else if (twins.length) add(auditStatus(twins), `${twins.length} look-alike Wi-Fi ${twins.length > 1 ? "networks" : "network"}`, `${list(twins)}.`, seeTab("network", true));
+  else if (twins.length) add(auditStatus(twins), `${twins.length} look-alike Wi-Fi ${twins.length > 1 ? "networks" : "network"}`, `${list(twins)}.`, see);
   else if (w && !w.names_visible) {
     const h = locationHelp();
-    add("info", OS === "mac" ? "Look-alike Wi-Fi check needs Location permission" : "Look-alike Wi-Fi check can't see your network's name", `${OS === "mac" ? "macOS hides Wi-Fi network names from apps without it" : "The name of your Wi-Fi is hidden"}, so copies of it can't be spotted.${h ? ` ${h.text}` : ""}`, h?.button || seeTab("network"));
+    add("info", "Look-alike Wi-Fi check needs Location permission", `macOS hides Wi-Fi network names from apps without it, so copies of your network's name can't be spotted.${h ? ` ${h.text}` : ""}`, h?.button || see);
   }
-  else if (w) add("good", `No look-alikes of “${w.ssid}”`, `${w.aps.length} access point${w.aps.length === 1 ? "" : "s"} use your network's name, all as expected.`, seeTab("network"));
-  else add("info", "Look-alike Wi-Fi check hasn't run yet", "It starts once the Wi-Fi scan has results.", seeTab("network"));
+  else if (w) add("good", `No look-alikes of “${w.ssid}”`, `${w.aps.length} access point${w.aps.length === 1 ? "" : "s"} use your network's name, all as expected.`, see);
+  else add("info", "Look-alike Wi-Fi check hasn't run yet", "It starts once the Wi-Fi scan has results.", see);
 
   // Certificates and interception
   const certAlerts = alertsOf("cert");
@@ -334,18 +307,18 @@ function auditChecks(add) {
   const states = hosts.map((t) => ({ t, e: (a.certs.entries || []).find((x) => x.target === t) })).filter((x) => x.e?.info);
   if (!s.cert_checks) add("info", "Certificate checks are off", "NetWatch isn't checking watched sites' certificates or looking for HTTPS interception.", off);
   else {
-    if (!hosts.length) add("info", "No site certificates checked", "Watch a website (Tools → Watched hosts) and NetWatch warns before its certificate expires or changes.", { label: "Watch a site", goto: "tools" });
-    else if (certAlerts.length) add(auditStatus(certAlerts), `${certAlerts.length} certificate problem${certAlerts.length > 1 ? "s" : ""}`, `${list(certAlerts)}.`, seeTab("certs", true));
+    if (!hosts.length) add("info", "No site certificates checked", "Watch a website (Connection page → Watched hosts) and NetWatch warns before its certificate expires or changes.", { label: "Watch a site", goto: "network" });
+    else if (certAlerts.length) add(auditStatus(certAlerts), `${certAlerts.length} certificate problem${certAlerts.length > 1 ? "s" : ""}`, `${list(certAlerts)}.`, see);
     else if (states.length) {
       const soonest = states.reduce((m, x) => (x.e.info.not_after < m.e.info.not_after ? x : m));
       const days = Math.floor((soonest.e.info.not_after - Date.now()) / AUDIT_DAY);
-      add("good", `${states.length} site certificate${states.length > 1 ? "s look" : " looks"} fine`, `The soonest to expire is ${soonest.t}, in ${days} day${days === 1 ? "" : "s"}.`, seeTab("certs"));
-    } else add("info", "Certificates not checked yet", "The first check runs shortly.", seeTab("certs"));
+      add("good", `${states.length} site certificate${states.length > 1 ? "s look" : " looks"} fine`, `The soonest to expire is ${soonest.t}, in ${days} day${days === 1 ? "" : "s"}.`, see);
+    } else add("info", "Certificates not checked yet", "The first check runs shortly.", see);
     const ic = a.certs.intercept;
     const hijack = alertsOf("tls_intercept");
-    if (hijack.length || ic?.verdict === "intercepted") add("bad", "HTTPS may be intercepted", "Big public sites presented certificates that don't chain to a public authority. A proxy or security software may be re-signing your HTTPS traffic.", seeTab("certs", hijack.length > 0));
-    else if (ic?.verdict === "ok") add("good", "HTTPS isn't being intercepted", `Checked ${ago(ic.checked_at)} against the public certificate authorities, independent of this computer's own list.`, seeTab("certs"));
-    else if (ic?.verdict === "inconclusive") add("note", "HTTPS interception check was inconclusive", "Some test sites verified and some didn't; NetWatch will look again.", seeTab("certs"));
-    else add("info", "HTTPS interception not checked yet", ic ? "No test site could be reached." : "It runs about once a day.", seeTab("certs"));
+    if (hijack.length || ic?.verdict === "intercepted") add("bad", "HTTPS may be intercepted", "Big public sites presented certificates that don't chain to a public authority. A proxy or security software may be re-signing your HTTPS traffic.", see);
+    else if (ic?.verdict === "ok") add("good", "HTTPS isn't being intercepted", `Checked ${ago(ic.checked_at)} against the public certificate authorities, independent of this Mac's keychain.`, see);
+    else if (ic?.verdict === "inconclusive") add("note", "HTTPS interception check was inconclusive", "Some test sites verified and some didn't; NetWatch will look again.", see);
+    else add("info", "HTTPS interception not checked yet", ic ? "No test site could be reached." : "It runs about once a day.", see);
   }
 }

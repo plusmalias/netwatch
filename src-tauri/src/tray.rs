@@ -1,7 +1,6 @@
 //! Menu-bar (tray) icon, so NetWatch keeps monitoring with its window closed.
 //! Right click shows a status menu; left click toggles a small dashboard
-//! popover (the "mini" window) under the icon. Linux only reports menu
-//! choices, not clicks on the icon, so the menu can open the popover too.
+//! popover (the "mini" window) under the icon.
 
 use crate::core::Core;
 use crate::util::now_ms;
@@ -9,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Monitor, Rect, Runtime, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, Rect, Runtime, WebviewWindow, WindowEvent};
 
 /// The tray menu's first line, which shows a one-line status.
 pub struct TrayStatus<R: Runtime>(pub MenuItem<R>);
@@ -34,13 +33,6 @@ static MINI_BLURRED_AT: AtomicU64 = AtomicU64::new(0);
 #[cfg(debug_assertions)]
 static MINI_PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The notification text for when traffic capture lost its access.
-pub const ACCESS_HINT: &str = if cfg!(target_os = "macos") {
-    "NetWatch needs access to monitor traffic — click its menu-bar icon to grant it."
-} else {
-    "NetWatch needs access to monitor traffic — open it from its tray icon to grant it."
-};
-
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -52,12 +44,11 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
 pub fn build(app: &tauri::App) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "Open NetWatch", true, None::<&str>)?;
-    let mini = MenuItem::with_id(app, "mini", "Open mini dashboard", true, None::<&str>)?;
     let scan = MenuItem::with_id(app, "scan", "Scan network now", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit NetWatch", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&status, &sep, &open, &mini, &scan, &sep2, &quit])?;
+    let menu = Menu::with_items(app, &[&status, &sep, &open, &scan, &sep2, &quit])?;
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("NetWatch")
         .menu(&menu)
@@ -75,7 +66,6 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app),
-            "mini" => open_mini_from_menu(app),
             "scan" => {
                 if let Some(core) = app.try_state::<Arc<Core>>() {
                     core.scan();
@@ -92,13 +82,9 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Sets the text beside the menu-bar icon, or clears it. Windows has no room
-/// for text there, so it goes in the icon's tooltip.
+/// Sets the text beside the menu-bar icon, or clears it.
 pub fn set_title<R: Runtime>(app: &AppHandle<R>, title: Option<&str>) {
     if let Some(tray) = app.tray_by_id("main") {
-        #[cfg(windows)]
-        let _ = tray.set_tooltip(Some(tooltip_text(title)));
-        #[cfg(not(windows))]
         let _ = tray.set_title(title);
     }
 }
@@ -141,12 +127,6 @@ pub fn title_text(
         }),
         _ => None,
     }
-}
-
-/// The icon's tooltip on Windows.
-#[cfg(any(windows, test))]
-fn tooltip_text(title: Option<&str>) -> String {
-    title.map_or_else(|| "NetWatch".into(), |t| format!("NetWatch\n{t}"))
 }
 
 // ------------------------------------------------------------------ popover
@@ -231,29 +211,27 @@ fn popover_spot(icon: &Rect, screens: &[Screen], size: (f64, f64)) -> Option<(f6
     Some(popover_origin(area, size, screen.work))
 }
 
-/// Where the popover goes when nobody knows where the icon is (Linux): the
-/// right-hand corner by the panel, which is at the bottom if the work area
-/// stops short there, else at the top.
-fn corner_origin(screen: &Screen, size: (f64, f64)) -> (f64, f64) {
-    let (b, w) = (screen.bounds, screen.work);
-    let bottom_panel = b.bottom() - w.bottom() > w.y - b.y;
-    let y = if bottom_panel { w.bottom() } else { w.y };
-    popover_origin(Area { x: w.right(), y, w: 0.0, h: 0.0 }, size, w)
-}
-
 fn screens<R: Runtime>(app: &AppHandle<R>) -> Vec<Screen> {
-    app.available_monitors().unwrap_or_default().iter().map(screen_of).collect()
-}
-
-fn screen_of(m: &Monitor) -> Screen {
     let area = |x: f64, y: f64, w: f64, h: f64, k: f64| Area { x: x / k, y: y / k, w: w / k, h: h / k };
-    let k = m.scale_factor().max(1.0);
-    let (p, s, wa) = (m.position(), m.size(), m.work_area());
-    Screen {
-        scale: k,
-        bounds: area(p.x as f64, p.y as f64, s.width as f64, s.height as f64, k),
-        work: area(wa.position.x as f64, wa.position.y as f64, wa.size.width as f64, wa.size.height as f64, k),
-    }
+    app.available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let k = m.scale_factor().max(1.0);
+            let (p, s, wa) = (m.position(), m.size(), m.work_area());
+            Screen {
+                scale: k,
+                bounds: area(p.x as f64, p.y as f64, s.width as f64, s.height as f64, k),
+                work: area(
+                    wa.position.x as f64,
+                    wa.position.y as f64,
+                    wa.size.width as f64,
+                    wa.size.height as f64,
+                    k,
+                ),
+            }
+        })
+        .collect()
 }
 
 fn mini_size<R: Runtime>(w: &WebviewWindow<R>) -> (f64, f64) {
@@ -276,21 +254,6 @@ fn toggle_mini<R: Runtime>(app: &AppHandle<R>, icon: &Rect) {
         let origin = popover_spot(icon, &screens(app), mini_size(&w));
         open_mini(app, &w, origin);
     }
-}
-
-/// The menu's "Open mini dashboard".
-fn open_mini_from_menu<R: Runtime>(app: &AppHandle<R>) {
-    let Some(w) = app.get_webview_window(MINI) else { return };
-    let size = mini_size(&w);
-    let icon = app.tray_by_id("main").and_then(|t| t.rect().ok().flatten());
-    let origin = match icon {
-        Some(icon) => popover_spot(&icon, &screens(app), size),
-        None => {
-            let main = app.primary_monitor().ok().flatten().map(|m| screen_of(&m));
-            main.or_else(|| screens(app).into_iter().next()).map(|s| corner_origin(&s, size))
-        }
-    };
-    open_mini(app, &w, origin);
 }
 
 fn open_mini<R: Runtime>(app: &AppHandle<R>, w: &WebviewWindow<R>, origin: Option<(f64, f64)>) {
@@ -427,22 +390,6 @@ mod tests {
         // Taller than the space: the top-left corner stays on screen.
         let short = area(0.0, 24.0, 1440.0, 400.0);
         assert_eq!(popover_origin(area(700.0, 0.0, 24.0, 24.0), SIZE, short).1, 24.0);
-    }
-
-    #[test]
-    fn opens_by_the_panel_when_the_icon_is_unknown() {
-        let screen = |y, h| Screen { scale: 1.0, bounds: area(0.0, 0.0, 1920.0, 1080.0), work: area(0.0, y, 1920.0, h) };
-        let x = 1920.0 - 360.0 - MINI_MARGIN;
-        assert_eq!(corner_origin(&screen(32.0, 1048.0), SIZE), (x, 32.0 + MINI_GAP));
-        assert_eq!(corner_origin(&screen(0.0, 1040.0), SIZE), (x, 1040.0 - 480.0 - MINI_MARGIN));
-        // No panel reported (some desktops don't say).
-        assert_eq!(corner_origin(&screen(0.0, 1080.0), SIZE), (x, MINI_GAP));
-    }
-
-    #[test]
-    fn puts_the_text_in_the_tooltip() {
-        assert_eq!(tooltip_text(None), "NetWatch");
-        assert_eq!(tooltip_text(Some("↓1.2 ↑0.3")), "NetWatch\n↓1.2 ↑0.3");
     }
 
     #[test]

@@ -60,10 +60,10 @@ fn dhcp_lease(iface: &str) -> Option<Lease> {
     parse_getpacket(&String::from_utf8_lossy(&out.stdout))
 }
 
-#[cfg(target_os = "linux")]
-use crate::sys_linux::dhcp_lease;
-#[cfg(windows)]
-use crate::sys_windows::dhcp_lease;
+#[cfg(not(target_os = "macos"))]
+fn dhcp_lease(_iface: &str) -> Option<Lease> {
+    None
+}
 
 /// macOS `ipconfig getpacket en0` output.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
